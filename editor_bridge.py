@@ -2787,7 +2787,7 @@ class EditorBridge:
 
                 if self._editor == "antigravity":
                     all_candidates = candidate_windows
-                    candidate_windows, _ = self._select_antigravity_windows(
+                    candidate_windows, provisional = self._select_antigravity_windows(
                         candidate_windows, target_path, used
                     )
                     candidate_windows = [
@@ -2802,6 +2802,11 @@ class EditorBridge:
                         ]
                     if not candidate_windows:
                         return None
+                    if provisional:
+                        logger.info(
+                            "Using the only unassigned Antigravity window as a provisional candidate; "
+                            "the selected project route must be verified before sending."
+                        )
 
                 candidates = [hwnd for hwnd, _title in candidate_windows]
                 selected = next((hwnd for hwnd in candidates if hwnd not in used), None)
@@ -2833,13 +2838,23 @@ class EditorBridge:
         project_path: str | Path,
         used_hwnds: set[int],
     ) -> tuple[List[tuple[int, str]], bool]:
-        """Select only windows whose title identifies the requested project."""
+        """Prefer exact project titles; allow one idle candidate for route verification."""
         exact = [
             (hwnd, title) for hwnd, title in candidate_windows
-            if cls._window_title_matches_project(title, project_path)
+            if hwnd not in used_hwnds
+            and cls._window_title_matches_project(title, project_path)
         ]
         if exact:
             return exact, False
+        available = [
+            (hwnd, title) for hwnd, title in candidate_windows
+            if hwnd not in used_hwnds
+        ]
+        if len(available) == 1:
+            # A generic/native Electron title is common. This candidate is only
+            # safe because _ensure_antigravity_workflow_target verifies its
+            # selected project and route before the prompt can be submitted.
+            return available, True
         return [], False
 
     def _interaction_lock(self, hwnd=None):

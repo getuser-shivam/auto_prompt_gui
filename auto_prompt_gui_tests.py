@@ -121,7 +121,7 @@ class WorkflowProjectMappingTests(unittest.TestCase):
             "iCampus_Website — Antigravity", Path("C:/Projects/iCampus")
         ))
 
-    def test_antigravity_rejects_generic_windows_without_project_identity(self):
+    def test_antigravity_provisionally_selects_only_one_unassigned_generic_window(self):
         project = Path("C:/Projects/iCampus_Website")
         candidates = [(101, "Antigravity")]
 
@@ -129,8 +129,8 @@ class WorkflowProjectMappingTests(unittest.TestCase):
             candidates, project, set()
         )
 
-        self.assertEqual(selected, [])
-        self.assertFalse(used_fallback)
+        self.assertEqual(selected, candidates)
+        self.assertTrue(used_fallback)
 
         selected, used_fallback = EditorBridge._select_antigravity_windows(
             candidates, project, {101}
