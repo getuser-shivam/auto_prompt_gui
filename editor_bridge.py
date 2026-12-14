@@ -978,49 +978,88 @@ class EditorBridge:
         self, document, project_name: str, *, selected_project: str = ""
     ):
         """Find the new-chat route for the selected project in Antigravity's live UIA tree."""
+        from collections import deque
+        from urllib.parse import parse_qs, urlsplit
+
         expected = project_name.strip().casefold()
-        matches = {}
-        for section in self._uia_descendants(document):
-            if self._uia_attr(section, "ControlTypeName", "") != "GroupControl":
+        # Preserve parent relationships: Antigravity can expose several
+        # project-chat links in its UIA document, while each project's title
+        # and link share a nearer pane/container. Filtering on GroupControl
+        # alone misses layouts where those containers are PaneControl or
+        # CustomControl.
+        nodes = []
+        queue = deque([(document, None, 0)])
+        while queue and len(nodes) < 10000:
+            control, parent_index, depth = queue.popleft()
+            index = len(nodes)
+            nodes.append((control, parent_index, depth))
+            if depth >= 45:
                 continue
-            descendants = list(self._uia_descendants(section, max_depth=10, max_nodes=1000))
-            has_project = any(
-                self._uia_attr(control, "ControlTypeName", "") in (
-                    "TextControl", "ButtonControl", "HyperlinkControl"
-                )
-                and str(self._uia_attr(control, "Name", "") or "").strip().casefold() == expected
-                for control in descendants
-            )
-            links = [
-                control for control in descendants
-                if self._uia_attr(control, "ControlTypeName", "") == "HyperlinkControl"
-                and str(self._uia_attr(control, "Name", "") or "").strip()
-                == "New Conversation in Project"
-            ]
-            if not has_project or len(links) != 1:
-                continue
-            href = self._uia_value(links[0])
             try:
-                from urllib.parse import parse_qs, urlsplit
-                project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
+                queue.extend((child, index, depth + 1) for child in control.GetChildren())
             except Exception:
-                project_id = ""
-            if project_id:
-                matches.setdefault(project_id, links[0])
+                continue
 
-        if len(matches) == 1:
-            project_id, link = next(iter(matches.items()))
-            return link, project_id
+        headings = set()
+        routes = []
+        for index, (control, _parent, _depth) in enumerate(nodes):
+            control_type = self._uia_attr(control, "ControlTypeName", "")
+            name = str(self._uia_attr(control, "Name", "") or "").strip()
+            if (
+                name.casefold() == expected
+                and control_type in ("TextControl", "ButtonControl", "HyperlinkControl")
+            ):
+                headings.add(index)
+            if (
+                control_type == "HyperlinkControl"
+                and name == "New Conversation in Project"
+            ):
+                href = self._uia_value(control)
+                project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
+                if project_id:
+                    routes.append((index, project_id, control))
 
-        # Recent Antigravity layouts render the project heading and its route
-        # as siblings instead of children of the same GroupControl. If the UI
-        # explicitly confirms the selected project, use only a single visible
-        # project chat route. Never guess when the page is on another project
-        # or exposes multiple routes.
+        def ancestry(index):
+            result = []
+            while index is not None:
+                result.append(index)
+                index = nodes[index][1]
+            return result
+
+        heading_paths = [set(ancestry(index)) for index in headings]
+        route_scores = {}
+        route_controls = {}
+        for route_index, project_id, control in routes:
+            route_path = ancestry(route_index)
+            shared_depths = [
+                nodes[ancestor][2]
+                for ancestor in route_path
+                if any(ancestor in heading_path for heading_path in heading_paths)
+            ]
+            if not shared_depths:
+                continue
+            score = max(shared_depths)
+            if score > route_scores.get(project_id, -1):
+                route_scores[project_id] = score
+                route_controls[project_id] = control
+
+        if route_scores:
+            best_score = max(route_scores.values())
+            best_ids = [project_id for project_id, score in route_scores.items() if score == best_score]
+            confirmed_selection = str(selected_project or "").strip().casefold() == expected
+            # A sole route that is only associated with the document root is
+            # safe only when Antigravity explicitly confirms the active project.
+            if len(best_ids) == 1 and (best_score > 0 or confirmed_selection):
+                project_id = best_ids[0]
+                return route_controls[project_id], project_id
+
+        # A flat layout may expose one route without a useful container. Use
+        # it only when the active project selector confirms the requested
+        # project. Multiple unrelated routes are never guessed between.
         confirmed_project = str(selected_project or "").strip().casefold() == expected
         global_links = {}
         if confirmed_project:
-            for control in self._uia_descendants(document):
+            for index, (control, _parent, _depth) in enumerate(nodes):
                 if (
                     self._uia_attr(control, "ControlTypeName", "") != "HyperlinkControl"
                     or str(self._uia_attr(control, "Name", "") or "").strip()
@@ -1028,20 +1067,17 @@ class EditorBridge:
                 ):
                     continue
                 href = self._uia_value(control)
-                try:
-                    from urllib.parse import parse_qs, urlsplit
-                    project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
-                except Exception:
-                    project_id = ""
+                project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
                 if project_id:
-                    global_links.setdefault(project_id, control)
+                    global_links.setdefault(project_id, (index, control))
         if confirmed_project and len(global_links) == 1:
-            project_id, link = next(iter(global_links.items()))
+            project_id, (_index, link) = next(iter(global_links.items()))
             return link, project_id
 
         raise RuntimeError(
             f"Antigravity's project picker could not resolve exactly one new-chat route for "
-            f"'{project_name}' (matched {len(matches)} grouped routes and "
+            f"'{project_name}' (found {len(routes)} routes; "
+            f"best project-container match: {max(route_scores.values(), default=-1)}; "
             f"{len(global_links)} routes for the confirmed selection). "
             "No prompt was sent."
         )
@@ -1279,14 +1315,15 @@ class EditorBridge:
             elif re.match(r"^\d+\s*/\s*\d+\s+steps?\b", name, re.IGNORECASE):
                 kind = "response_text"
             elif control_type == "ButtonControl" and re.search(
-                r"\b(?:finished|completed|passed|failed|cancelled|stopped)\b",
+                r"\b(?:finished|completed|passed|failed|cancelled|stopped)\b|"
+                r"\b(?:\d+\s+)?(?:background\s+)?tasks?\s+running\b",
                 name,
                 re.IGNORECASE,
             ):
                 # Antigravity exposes some final subtask/verification markers
                 # as buttons (for example, "Run full verification ... finished").
                 # Keep these in transcript order so the completion gate can
-                # distinguish an old progress update from its later result.
+                # distinguish a later result from active delegated work.
                 kind = "response_text"
             elif control_type == "TextControl":
                 kind = "response_text"
@@ -1373,8 +1410,8 @@ class EditorBridge:
                 return True
         pending_patterns = (
             r"\b(?:still\s+)?waiting\s+for\b",
-            r"\bawaiting\b.{0,160}\b(?:task|scan|job|process|subtask|completion|result)\b",
-            r"\b(?:task|scan|job|process|subtask)\b.{0,120}\b(?:still\s+running|running|in progress|pending|not finished|not complete|not completed)\b",
+            r"\bawaiting\b.{0,160}\b(?:tasks?|scans?|jobs?|process(?:es)?|subtasks?|completion|result)\b",
+            r"\b(?:tasks?|scans?|jobs?|process(?:es)?|subtasks?)\b.{0,120}\b(?:still\s+running|running|in progress|pending|not finished|not complete|not completed)\b",
             r"\b(?:still\s+)?(?:running|working)\s+in\s+the\s+background\b",
             r"\b(?:has not|hasn't|is not|isn't)\s+(?:yet\s+)?(?:finished|completed|complete)\b",
             r"\bworking through (?:the )?(?:remaining )?steps\b",
@@ -1406,10 +1443,10 @@ class EditorBridge:
                 r"\b(?:test(?:s)?|lint|build|verification|checks?)\b",
             ),
             "task": (
-                r"\b(?:task|subtask|job|process|background work)\b.{0,120}"
+                r"\b(?:tasks?|subtasks?|jobs?|process(?:es)?|background work)\b.{0,120}"
                 r"\b(?:passed|finished|completed|verified|succeeded|done)\b",
                 r"\b(?:passed|finished|completed|verified|succeeded|done)\b.{0,120}"
-                r"\b(?:task|subtask|job|process|background work)\b",
+                r"\b(?:tasks?|subtasks?|jobs?|process(?:es)?|background work)\b",
             ),
             "general": (
                 r"\b(?:all|full|remaining|entire)\s+(?:work|tasks?|steps?|checks?|"
@@ -1445,7 +1482,7 @@ class EditorBridge:
                 category = "history"
             elif re.search(r"\b(?:test(?:s)?|lint|build|verification|checks?)\b", pending_context):
                 category = "verification"
-            elif re.search(r"\b(?:task|subtask|job|process|background work)\b", pending_context):
+            elif re.search(r"\b(?:tasks?|subtasks?|jobs?|process(?:es)?|background work)\b", pending_context):
                 category = "task"
             else:
                 category = "general"
@@ -1518,12 +1555,6 @@ class EditorBridge:
                     detail += " The commit was blocked because C: has no free disk space."
                 return False, detail
 
-        # A response's own Copy/Like/Dislike controls or the enabled composer
-        # send control are rendered after Antigravity stops generating. The
-        # active Stop control is checked above; once absent, this live UI state
-        # is authoritative over stale progress prose and task counters.
-        if completion_ui_signal:
-            return True, "Antigravity response controls confirm completion"
 
         if progress:
             latest_progress = progress[-1]
@@ -1552,6 +1583,12 @@ class EditorBridge:
         # interrupt the prior step.
         if cls._antigravity_reports_pending_work(response):
             return False, "Antigravity reports unfinished background work; waiting before the next step"
+
+        # Copy/Like/Dislike and a ready composer can appear while delegated
+        # tasks are still running. Treat them as completion signals only after
+        # the live response text and task count show no unresolved work.
+        if completion_ui_signal:
+            return True, "Antigravity response controls confirm completion"
         if not has_duration_marker:
             return True, "Antigravity response present without a duration marker"
         return True, "Antigravity response completed"

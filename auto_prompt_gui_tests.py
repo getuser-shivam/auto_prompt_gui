@@ -189,6 +189,46 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(link.Name, "New Conversation in Project")
         self.assertEqual(actual_project_id, project_id)
 
+    def test_antigravity_project_route_uses_nearest_project_container_when_tree_has_many_routes(self):
+        class FakeControl:
+            def __init__(self, name, control_type, children=(), value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+                self._value = value
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+        def project_section(name, project_id):
+            return FakeControl(name, "PaneControl", children=[
+                FakeControl(name, "TextControl"),
+                FakeControl(
+                    "New Conversation in Project",
+                    "HyperlinkControl",
+                    value=f"http://127.0.0.1:14364/?project={project_id}",
+                ),
+            ])
+
+        document = FakeControl("Antigravity", "DocumentControl", children=[
+            FakeControl("Sidebar", "PaneControl", children=[
+                project_section("iCampus_Website", "icampus-project"),
+                project_section("OtherProjectOne", "other-project-one"),
+                project_section("OtherProjectTwo", "other-project-two"),
+            ])
+        ])
+        bridge = object.__new__(EditorBridge)
+
+        link, actual_project_id = bridge._find_antigravity_project_link(
+            document, "iCampus_Website", selected_project="iCampus_Website"
+        )
+
+        self.assertEqual(link.Name, "New Conversation in Project")
+        self.assertEqual(actual_project_id, "icampus-project")
+
     def test_antigravity_project_route_fallback_rejects_wrong_or_ambiguous_selection(self):
         class FakeControl:
             def __init__(self, name, control_type, value=""):
@@ -415,6 +455,32 @@ class AntigravityCompletionGateTests(unittest.TestCase):
         self.assertTrue(can_advance)
         self.assertEqual(reason, "Antigravity response controls confirm completion")
 
+    def test_snapshot_captures_active_task_count_from_current_reply(self):
+        class FakeControl:
+            def __init__(self, name, control_type="CustomControl", children=()):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+
+            def GetChildren(self):
+                return self._children
+
+        document = FakeControl("document", children=[
+            FakeControl("You said", "HeadingControl"),
+            FakeControl("Run checks", "TextControl"),
+            FakeControl("Agent said", "HeadingControl"),
+            FakeControl("The checks are still running.", "TextControl"),
+            FakeControl("2 tasks running", "ButtonControl"),
+            FakeControl("Message input", "ComboBoxControl"),
+        ])
+        bridge = object.__new__(EditorBridge)
+        bridge._antigravity_document = lambda _hwnd: document
+
+        snapshot = bridge._antigravity_conversation_snapshot(1)
+
+        self.assertIn("2 tasks running", snapshot["response_text"])
+        self.assertTrue(EditorBridge._antigravity_reports_pending_work(snapshot["response_text"]))
+
     def test_wait_returns_immediately_when_current_reply_has_response_actions(self):
         bridge = object.__new__(EditorBridge)
         bridge._editor = "antigravity"
@@ -490,12 +556,51 @@ class AntigravityCompletionGateTests(unittest.TestCase):
         self.assertFalse(can_advance)
         self.assertIn("stop control", reason)
 
-    def test_ready_response_controls_complete_even_if_stale_text_mentions_pending_work(self):
+    def test_ready_response_controls_do_not_override_unfinished_background_work(self):
         snapshot = {
             "user_count": 5,
             "agent_after_latest_user": True,
             "status": "",
             "response_text": "Still waiting for the background scan to finish.",
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+            "send_button_ready": True,
+        }
+
+        can_advance, reason = EditorBridge._antigravity_completion_gate(self.baseline, snapshot)
+
+        self.assertFalse(can_advance)
+        self.assertIn("unfinished background work", reason)
+
+    def test_active_task_count_blocks_ready_response_controls(self):
+        baseline = {"user_count": 4, "background_task_count": 2}
+        snapshot = {
+            "user_count": 5,
+            "agent_after_latest_user": True,
+            "status": "Worked for 2m",
+            "response_text": "The requested changes are ready.",
+            "background_task_count": 3,
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+            "send_button_ready": True,
+        }
+
+        can_advance, reason = EditorBridge._antigravity_completion_gate(baseline, snapshot)
+
+        self.assertFalse(can_advance)
+        self.assertIn("task count", reason)
+
+    def test_completed_pending_work_allows_ready_response_controls(self):
+        snapshot = {
+            "user_count": 5,
+            "agent_after_latest_user": True,
+            "status": "Worked for 2m",
+            "response_text": (
+                "Still waiting for 2 tasks to finish. All 2 tasks completed; "
+                "the requested changes are ready."
+            ),
             "composer_available": True,
             "generation_active": False,
             "response_actions_visible": True,
