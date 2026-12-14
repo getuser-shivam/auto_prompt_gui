@@ -157,6 +157,75 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(selected, [candidates[0]])
         self.assertFalse(used_fallback)
 
+    def test_antigravity_project_route_finds_sibling_link_in_current_ui_layout(self):
+        class FakeControl:
+            def __init__(self, name, control_type, children=(), value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+                self._value = value
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+        project_id = "8bb9d32b-581e-48af-a6df-2663a3710168"
+        document = FakeControl("Antigravity", "DocumentControl", children=[
+            FakeControl("iCampus_Website", "TextControl"),
+            FakeControl(
+                "New Conversation in Project",
+                "HyperlinkControl",
+                value=f"http://127.0.0.1:2446/?project={project_id}",
+            ),
+        ])
+        bridge = object.__new__(EditorBridge)
+
+        link, actual_project_id = bridge._find_antigravity_project_link(
+            document, "iCampus_Website", selected_project="iCampus_Website"
+        )
+
+        self.assertEqual(link.Name, "New Conversation in Project")
+        self.assertEqual(actual_project_id, project_id)
+
+    def test_antigravity_project_route_fallback_rejects_wrong_or_ambiguous_selection(self):
+        class FakeControl:
+            def __init__(self, name, control_type, value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = []
+                self._value = value
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+        document = FakeControl("Antigravity", "DocumentControl")
+        document._children = [
+            FakeControl("iCampus_Website", "TextControl"),
+            FakeControl(
+                "New Conversation in Project", "HyperlinkControl",
+                "http://127.0.0.1:2446/?project=project-one",
+            ),
+            FakeControl(
+                "New Conversation in Project", "HyperlinkControl",
+                "http://127.0.0.1:2446/?project=project-two",
+            ),
+        ]
+        bridge = object.__new__(EditorBridge)
+
+        with self.assertRaisesRegex(RuntimeError, "No prompt was sent"):
+            bridge._find_antigravity_project_link(
+                document, "iCampus_Website", selected_project="Another_Project"
+            )
+        with self.assertRaisesRegex(RuntimeError, "No prompt was sent"):
+            bridge._find_antigravity_project_link(
+                document, "iCampus_Website", selected_project="iCampus_Website"
+            )
+
     def test_changing_project_clears_the_workflow_window_assignment(self):
         session = "workflow:mapping-test"
         with tempfile.TemporaryDirectory() as directory:

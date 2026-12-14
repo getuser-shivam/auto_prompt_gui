@@ -974,22 +974,28 @@ class EditorBridge:
         except Exception:
             return False
 
-    def _find_antigravity_project_link(self, document, project_name: str):
-        """Find the New Conversation link inside the exact project section."""
+    def _find_antigravity_project_link(
+        self, document, project_name: str, *, selected_project: str = ""
+    ):
+        """Find the new-chat route for the selected project in Antigravity's live UIA tree."""
+        expected = project_name.strip().casefold()
         matches = {}
         for section in self._uia_descendants(document):
-            if section.ControlTypeName != "GroupControl":
+            if self._uia_attr(section, "ControlTypeName", "") != "GroupControl":
                 continue
-            descendants = list(self._uia_descendants(section, max_depth=3, max_nodes=100))
+            descendants = list(self._uia_descendants(section, max_depth=10, max_nodes=1000))
             has_project = any(
-                control.ControlTypeName == "TextControl"
-                and (control.Name or "").strip().casefold() == project_name.casefold()
+                self._uia_attr(control, "ControlTypeName", "") in (
+                    "TextControl", "ButtonControl", "HyperlinkControl"
+                )
+                and str(self._uia_attr(control, "Name", "") or "").strip().casefold() == expected
                 for control in descendants
             )
             links = [
                 control for control in descendants
-                if control.ControlTypeName == "HyperlinkControl"
-                and (control.Name or "").strip() == "New Conversation in Project"
+                if self._uia_attr(control, "ControlTypeName", "") == "HyperlinkControl"
+                and str(self._uia_attr(control, "Name", "") or "").strip()
+                == "New Conversation in Project"
             ]
             if not has_project or len(links) != 1:
                 continue
@@ -1002,13 +1008,43 @@ class EditorBridge:
             if project_id:
                 matches.setdefault(project_id, links[0])
 
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"Antigravity does not expose one unambiguous project entry for '{project_name}'. "
-                "Open that folder as an Antigravity project, then retry."
-            )
-        project_id, link = next(iter(matches.items()))
-        return link, project_id
+        if len(matches) == 1:
+            project_id, link = next(iter(matches.items()))
+            return link, project_id
+
+        # Recent Antigravity layouts render the project heading and its route
+        # as siblings instead of children of the same GroupControl. If the UI
+        # explicitly confirms the selected project, use only a single visible
+        # project chat route. Never guess when the page is on another project
+        # or exposes multiple routes.
+        confirmed_project = str(selected_project or "").strip().casefold() == expected
+        global_links = {}
+        if confirmed_project:
+            for control in self._uia_descendants(document):
+                if (
+                    self._uia_attr(control, "ControlTypeName", "") != "HyperlinkControl"
+                    or str(self._uia_attr(control, "Name", "") or "").strip()
+                    != "New Conversation in Project"
+                ):
+                    continue
+                href = self._uia_value(control)
+                try:
+                    from urllib.parse import parse_qs, urlsplit
+                    project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
+                except Exception:
+                    project_id = ""
+                if project_id:
+                    global_links.setdefault(project_id, control)
+        if confirmed_project and len(global_links) == 1:
+            project_id, link = next(iter(global_links.items()))
+            return link, project_id
+
+        raise RuntimeError(
+            f"Antigravity's project picker could not resolve exactly one new-chat route for "
+            f"'{project_name}' (matched {len(matches)} grouped routes and "
+            f"{len(global_links)} routes for the confirmed selection). "
+            "No prompt was sent."
+        )
 
     def _antigravity_page_state(self, hwnd) -> Dict[str, Any]:
         last_error = None
@@ -1656,7 +1692,13 @@ class EditorBridge:
         ):
             project_id = current["project_id"]
         else:
-            link, project_id = self._find_antigravity_project_link(document, self._project_path.name)
+            link, project_id = self._find_antigravity_project_link(
+                document,
+                self._project_path.name,
+                selected_project=(
+                    current.get("selected_project") or current.get("project_breadcrumb", "")
+                ),
+            )
             try:
                 link.Click(waitTime=0.1)
             except Exception as exc:
