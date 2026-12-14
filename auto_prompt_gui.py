@@ -11,6 +11,7 @@ import threading
 import os
 import sys
 import json
+import logging
 import time
 import re
 import webbrowser
@@ -24,14 +25,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from workflow_engine import WorkflowEngine, Workflow, WorkflowStep
 from editor_bridge import EditorBridge
 from ai_chatbot import AIChatbot
+from git_sync import GitSyncError, inspect_git_project, safe_remote_display, sync_git_project
 try:
-    from playwright_browser_manager import get_playwright_manager
-except ImportError:
+    from playwright_browser_manager import get_playwright_manager, normalize_ai_studio_url
+    _studio_import_error = ""
+except ImportError as exc:
     get_playwright_manager = None
+    _studio_import_error = str(exc)
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+logger = logging.getLogger(__name__)
+STUDIO_HOME = "https://aistudio.google.com/"
+LEGACY_PORTFOLIO_URL = (
+    "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91"
+    "?showPreview=true&showAssistant=true"
+)
+
+# ─────────────────────────────────────────────────────
 # Color Palette
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────
 COLORS = {
     "bg_dark": "#0d1117",
     "bg_mid": "#161b22",
@@ -64,11 +75,11 @@ STATUS_COLORS = {
 }
 
 STATUS_ICONS = {
-    "pending": "â—‹",
-    "running": "â³",
-    "completed": "âœ…",
-    "failed": "âŒ",
-    "skipped": "â­ï¸",
+    "pending": "○",
+    "running": "⏳",
+    "completed": "✅",
+    "failed": "❌",
+    "skipped": "⏭️",
 }
 
 
@@ -106,7 +117,7 @@ class StepOverlay(tk.Toplevel):
         
         # Small Stop Button
         self._stop_btn = tk.Button(
-            content, text="â¹ STOP", font=("Segoe UI", 8, "bold"),
+            content, text="⏹ STOP", font=("Segoe UI", 8, "bold"),
             bg=COLORS["red_dim"], fg="#ffffff",
             activebackground=COLORS["red"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=10, pady=4,
@@ -115,7 +126,7 @@ class StepOverlay(tk.Toplevel):
         self._stop_btn.pack(side=tk.RIGHT, padx=(10, 0))
         
         # Grip icon for dragging
-        tk.Label(content, text="â ¿", font=("Segoe UI", 12), bg=COLORS["bg_card"], fg=COLORS["text_muted"]).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Label(content, text="⠿", font=("Segoe UI", 12), bg=COLORS["bg_card"], fg=COLORS["text_muted"]).pack(side=tk.RIGHT, padx=(8, 0))
 
     def update_status(self, text):
         self._status_label.config(text=text)
@@ -142,7 +153,7 @@ class AutoPromptGUI:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("🤖 Auto-Prompt Workflow Runner [PATCHED]")
+        self.root.title("🤖 Auto-Prompt Workflow Runner [Quota & Timeout Fix]")
         self.root.geometry("1100x780")
         self.root.minsize(900, 600)
         self.root.configure(bg=COLORS["bg_dark"])
@@ -153,6 +164,12 @@ class AutoPromptGUI:
         self.engines = {}
         self.bridges = {}
         self._workflow_target_settings = {}
+        self._default_project_path = str(Path.cwd())
+        self._default_editor_key = "antigravity"
+        self._default_mode = "clipboard"
+        self._workflow_started_at = {}
+        self._git_operation_active = False
+        self._github_lookup_generation = 0
         self._overlays = {}
         self.chatbot = AIChatbot()
         self._overlay: Optional[StepOverlay] = None
@@ -170,9 +187,14 @@ class AutoPromptGUI:
 
         # UI state
         self._active_workflow: Optional[Workflow] = None
+        self._last_workflow_name = ""
         self._execution_thread: Optional[threading.Thread] = None
         self._chat_panel_visible = False
         self._connection_monitor_id = None
+        self._connection_monitor_active = False
+        self._connection_monitor_generation = 0
+        self._studio_connecting = set()
+        self._studio_publishing = set()
         self._all_workflows = dict(self.engine.builtin_workflows)
         self.hidden_workflows: List[str] = []
         self.pinned_workflows: List[str] = ["iPortfolio"]
@@ -199,7 +221,7 @@ class AutoPromptGUI:
         self._use_ocr_var = tk.BooleanVar(value=True)
         self._refresh_step_var = tk.BooleanVar(value=False)
         self._auto_rotate_var = tk.BooleanVar(value=True)
-        self._auto_republish_var = tk.BooleanVar(value=True)
+        self._auto_republish_var = tk.BooleanVar(value=False)
         self._delay_var = tk.StringVar(value="3.0")
         self._global_delay_var = tk.StringVar(value="")  # Empty = use default delay
         self._loop_var = tk.BooleanVar(value=False)
@@ -229,11 +251,15 @@ class AutoPromptGUI:
         # Populate sidebar (respecting hidden status)
         self._populate_workflow_list()
 
-        # Select first visible workflow
+        # Restore the last selected workflow so startup does not unexpectedly
+        # open a different project's workflow after the user switches tasks.
         if self._all_workflows:
             visible_names = [n for n in self._all_workflows.keys() if n not in self.hidden_workflows]
             if visible_names:
-                self._select_workflow(visible_names[0])
+                preferred_name = self._last_workflow_name
+                self._select_workflow(
+                    preferred_name if preferred_name in visible_names else visible_names[0]
+                )
             else:
                 self._select_workflow(list(self._all_workflows.keys())[0])
 
@@ -248,11 +274,9 @@ class AutoPromptGUI:
         self._stop_every_x_var.trace_add("write", lambda *a: self._save_settings())
         self._enable_overlay_var.trace_add("write", lambda *a: self._save_settings())
         self._use_ocr_var.trace_add("write", lambda *a: self._on_ocr_toggle())
-        self._context_agent_var.trace_add("write", lambda *a: self._on_context_agent_toggle())
-        self._refresh_step_var.trace_add("write", lambda *a: self._on_refresh_step_toggle())
         self._auto_rotate_var.trace_add("write", lambda *a: self._on_auto_rotate_toggle())
         self._auto_republish_var.trace_add("write", lambda *a: self._on_auto_republish_toggle())
-        self._project_var.trace_add("write", lambda *a: self._save_settings())
+        self._project_var.trace_add("write", self._on_project_path_change)
 
         # Sync UI and Bridge state
         self._on_editor_change()
@@ -264,9 +288,9 @@ class AutoPromptGUI:
         # Close handler
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # STYLES
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _setup_styles(self):
         style = ttk.Style()
         style.theme_use("clam")
@@ -369,25 +393,25 @@ class AutoPromptGUI:
         style.map("Vertical.TScrollbar",
                   background=[("active", COLORS["bg_hover"]), ("pressed", COLORS["accent"])])
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # BUILD UI
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _build_ui(self):
-        # â”€â”€ Top Bar â”€â”€
+        # ── Top Bar ──
         top_bar = tk.Frame(self.root, bg=COLORS["bg_mid"], height=56)
         top_bar.pack(fill=tk.X, side=tk.TOP)
         top_bar.pack_propagate(False)
 
-        tk.Label(top_bar, text="âš¡", font=("Segoe UI", 20),
+        tk.Label(top_bar, text="⚡", font=("Segoe UI", 20),
                  bg=COLORS["bg_mid"], fg=COLORS["yellow"]).pack(side=tk.LEFT, padx=(16, 4))
         tk.Label(top_bar, text="Auto-Prompt Workflow Runner", font=("Segoe UI", 14, "bold"),
                  bg=COLORS["bg_mid"], fg=COLORS["text"]).pack(side=tk.LEFT)
-        tk.Label(top_bar, text="Chain prompts â†’ Auto develop", font=("Segoe UI", 9),
+        tk.Label(top_bar, text="Chain prompts → Auto develop", font=("Segoe UI", 9),
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(12, 0))
 
         # Settings button
         settings_btn = tk.Button(
-            top_bar, text="âš™ Settings", font=("Segoe UI", 9),
+            top_bar, text="⚙ Settings", font=("Segoe UI", 9),
             bg=COLORS["bg_card"], fg=COLORS["text_dim"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["text"],
             relief="flat", bd=0, padx=12, pady=4,
@@ -397,7 +421,7 @@ class AutoPromptGUI:
 
         # AI Chat toggle button
         self._chat_toggle_btn = tk.Button(
-            top_bar, text="ðŸ¤– AI Chat", font=("Segoe UI", 9, "bold"),
+            top_bar, text="🤖 AI Chat", font=("Segoe UI", 9, "bold"),
             bg=COLORS["purple"], fg="#ffffff",
             activebackground=COLORS["accent"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=12, pady=4,
@@ -405,12 +429,12 @@ class AutoPromptGUI:
         )
         self._chat_toggle_btn.pack(side=tk.RIGHT, padx=(0, 6))
 
-        # â”€â”€ Main horizontal split â”€â”€
+        # ── Main horizontal split ──
         main = tk.PanedWindow(self.root, orient=tk.HORIZONTAL,
                                bg=COLORS["border"], sashwidth=2, sashrelief="flat")
         main.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
-        # â”€â”€ LEFT: Workflow Sidebar â”€â”€
+        # ── LEFT: Workflow Sidebar ──
         sidebar = tk.Frame(main, bg=COLORS["bg_mid"], width=220)
         main.add(sidebar, minsize=180, width=220)
 
@@ -429,7 +453,7 @@ class AutoPromptGUI:
         add_btn.pack(side=tk.RIGHT)
 
         self._unhide_btn = tk.Button(
-            sidebar_header, text="ðŸ‘ Show", font=("Segoe UI", 8),
+            sidebar_header, text="👁 Show", font=("Segoe UI", 8),
             bg=COLORS["bg_mid"], fg=COLORS["text_dim"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["text"],
             relief="flat", bd=0, padx=6, pady=2,
@@ -473,25 +497,31 @@ class AutoPromptGUI:
         self._sidebar_canvas.bind("<Enter>", lambda e: self._sidebar_canvas.bind_all("<MouseWheel>", _on_sidebar_mousewheel))
         self._sidebar_canvas.bind("<Leave>", lambda e: self._sidebar_canvas.unbind_all("<MouseWheel>"))
 
-        # â”€â”€ RIGHT: Main content area â”€â”€
+        # ── RIGHT: Main content area ──
         right = tk.Frame(main, bg=COLORS["bg_dark"])
         main.add(right, minsize=600)
 
-        # â”€â”€ Right top split: config bar + steps â”€â”€
+        # ── Right top split: config bar + steps ──
         # Config bar
-        config_bar = tk.Frame(right, bg=COLORS["bg_card"], height=50)
+        config_bar = tk.Frame(right, bg=COLORS["bg_card"])
         config_bar.pack(fill=tk.X, padx=12, pady=(10, 0))
-        config_bar.pack_propagate(False)
+
+        # Separate target actions from editor settings so narrow windows do not
+        # pack controls off the edge of a single crowded row.
+        target_row = tk.Frame(config_bar, bg=COLORS["bg_card"])
+        target_row.pack(fill=tk.X, padx=10, pady=(3, 0))
+        options_row = tk.Frame(config_bar, bg=COLORS["bg_card"])
+        options_row.pack(fill=tk.X, padx=10, pady=(1, 3))
 
         # Container for project path / cloud target controls
-        self._target_frame = tk.Frame(config_bar, bg=COLORS["bg_card"])
-        self._target_frame.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 4))
+        self._target_frame = tk.Frame(target_row, bg=COLORS["bg_card"])
+        self._target_frame.pack(fill=tk.X, expand=True)
 
-        self._project_label = tk.Label(self._target_frame, text="ðŸ“ Project:", font=("Segoe UI", 9),
+        self._project_label = tk.Label(self._target_frame, text="📁 Project:", font=("Segoe UI", 9),
                  bg=COLORS["bg_card"], fg=COLORS["text_dim"])
         self._project_label.pack(side=tk.LEFT, padx=(0, 4))
         
-        self._project_var = tk.StringVar(value=str(Path.cwd().parent))
+        self._project_var = tk.StringVar(value=self._default_project_path)
         self._project_entry = tk.Entry(
             self._target_frame, textvariable=self._project_var,
             font=("Segoe UI", 9), bg=COLORS["bg_input"],
@@ -499,6 +529,8 @@ class AutoPromptGUI:
             relief="flat", bd=0,
         )
         self._project_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
+        self._project_entry.bind("<Return>", lambda _event: self._refresh_github_remote_url())
+        self._project_entry.bind("<FocusOut>", lambda _event: self._refresh_github_remote_url())
 
         self._browse_btn = tk.Button(
             self._target_frame, text="Browse", font=("Segoe UI", 8),
@@ -509,15 +541,30 @@ class AutoPromptGUI:
         )
         self._browse_btn.pack(side=tk.LEFT, padx=(0, 4))
 
-        self._cloud_target_label = tk.Label(
-            self._target_frame, 
-            text="ðŸŒ Target: Google AI Studio (Web Workspace Â· No local folder needed)", 
-            font=("Segoe UI", 9, "bold"),
-            bg=COLORS["bg_card"], fg=COLORS["cyan"]
+        self._studio_url_row = tk.Frame(config_bar, bg=COLORS["bg_card"])
+        tk.Label(
+            self._studio_url_row, text="Studio URL", font=("Segoe UI", 9),
+            bg=COLORS["bg_card"], fg=COLORS["text_dim"],
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._studio_url_var = tk.StringVar(value=STUDIO_HOME)
+        self._studio_url_entry = tk.Entry(
+            self._studio_url_row, textvariable=self._studio_url_var,
+            font=("Segoe UI", 9), bg=COLORS["bg_input"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], disabledbackground=COLORS["bg_input"],
+            disabledforeground=COLORS["text_dim"], relief="flat", bd=0,
         )
+        self._studio_url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
+        self._studio_url_entry.bind("<Return>", lambda _event: self._save_studio_url())
+        self._save_studio_url_btn = tk.Button(
+            self._studio_url_row, text="Save URL", font=("Segoe UI", 8, "bold"),
+            bg=COLORS["bg_input"], fg=COLORS["accent"], relief="flat", bd=0,
+            padx=8, command=self._save_studio_url,
+        )
+        self._save_studio_url_btn.pack(side=tk.LEFT)
+        self._editor_options_row = options_row
 
         self._open_url_btn = tk.Button(
-            self._target_frame, text="ðŸŒ Open AI Studio", font=("Segoe UI", 8, "bold"),
+            self._target_frame, text="🌐 Connect / Open Studio", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["cyan"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["cyan"],
             relief="flat", bd=0, padx=8,
@@ -525,25 +572,25 @@ class AutoPromptGUI:
         )
 
         self._republish_btn = tk.Button(
-            self._target_frame, text="ðŸš€ Publish / Republish", font=("Segoe UI", 8, "bold"),
+            self._target_frame, text="🚀 Publish / Republish", font=("Segoe UI", 8, "bold"),
             bg=COLORS["green_dim"], fg=COLORS["green"],
             activebackground=COLORS["green"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=8,
             command=self._on_manual_republish,
         )
 
-        self._browser_usage_var = tk.StringVar(value="Model: â€” | AI Studio usage: â€”")
+        self._browser_usage_var = tk.StringVar(value="Model: waiting for Studio | prompts: 0 | quota switches: 0")
         self._browser_usage_label = tk.Label(
             self._target_frame, textvariable=self._browser_usage_var,
             font=("Segoe UI", 8), bg=COLORS["bg_card"], fg=COLORS["text_dim"],
-            anchor="e",
+            anchor="w",
         )
 
         # Editor selector
-        tk.Label(config_bar, text="Editor:", font=("Segoe UI", 9),
+        tk.Label(options_row, text="Editor:", font=("Segoe UI", 9),
                  bg=COLORS["bg_card"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(8, 4))
         editor_combo = ttk.Combobox(
-            config_bar, textvariable=self._editor_display_var,
+            options_row, textvariable=self._editor_display_var,
             values=self._editor_display_options,
             state="readonly", width=18, style="Dark.TCombobox",
         )
@@ -551,38 +598,38 @@ class AutoPromptGUI:
         editor_combo.bind("<<ComboboxSelected>>", self._on_editor_change)
 
         # Send mode
-        tk.Label(config_bar, text="Mode:", font=("Segoe UI", 9),
+        tk.Label(options_row, text="Mode:", font=("Segoe UI", 9),
                  bg=COLORS["bg_card"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(8, 4))
         self._mode_var = tk.StringVar(value="clipboard")
         mode_combo = ttk.Combobox(
-            config_bar, textvariable=self._mode_var,
-            values=["clipboard", "file_drop", "terminal", "auto_interact", "ai_chat"],
+            options_row, textvariable=self._mode_var,
+            values=["clipboard", "file_drop", "terminal", "auto_interact"],
             state="readonly", width=12, style="Dark.TCombobox",
         )
         mode_combo.pack(side=tk.LEFT, padx=(0, 10))
         mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
 
         # Step Delay Override (Global)
-        tk.Label(config_bar, text="Step Delay Override (s):", font=("Segoe UI", 9),
+        tk.Label(options_row, text="Step Delay Override (s):", font=("Segoe UI", 9),
                  bg=COLORS["bg_card"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(8, 4))
-        tk.Entry(config_bar, textvariable=self._global_delay_var, width=5,
+        tk.Entry(options_row, textvariable=self._global_delay_var, width=5,
                  font=("Cascadia Code", 9), bg=COLORS["bg_input"], fg=COLORS["text"],
                  relief="flat", justify="center").pack(side=tk.LEFT, padx=(0, 4))
         
         tk.Button(
-            config_bar, text="âš¡ Apply", font=("Segoe UI", 8, "bold"),
+            options_row, text="⚡ Apply", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["yellow"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["yellow"],
             relief="flat", bd=0, padx=8, pady=2,
             command=self._apply_global_delay,
         ).pack(side=tk.LEFT, padx=(0, 8))
 
-        # â”€â”€ Vertical split: steps editor on top, execution log on bottom â”€â”€
+        # ── Vertical split: steps editor on top, execution log on bottom ──
         content_pane = tk.PanedWindow(right, orient=tk.VERTICAL,
                                        bg=COLORS["border"], sashwidth=2, sashrelief="flat")
         content_pane.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
 
-        # â”€â”€ STEP EDITOR â”€â”€
+        # ── STEP EDITOR ──
         steps_outer = tk.Frame(content_pane, bg=COLORS["bg_card"])
         content_pane.add(steps_outer, minsize=200, height=340)
 
@@ -625,7 +672,7 @@ class AutoPromptGUI:
         vars_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         save_wf_btn = tk.Button(
-            wf_actions, text="ðŸ’¾ Save", font=("Segoe UI", 9),
+            wf_actions, text="💾 Save", font=("Segoe UI", 9),
             bg=COLORS["bg_input"], fg=COLORS["text_dim"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["text"],
             relief="flat", bd=0, padx=10, pady=3,
@@ -633,8 +680,17 @@ class AutoPromptGUI:
         )
         save_wf_btn.pack(side=tk.LEFT, padx=(8, 0))
 
+        rename_wf_btn = tk.Button(
+            wf_actions, text="✎ Rename", font=("Segoe UI", 9),
+            bg=COLORS["bg_input"], fg=COLORS["cyan"],
+            activebackground=COLORS["bg_hover"], activeforeground=COLORS["cyan"],
+            relief="flat", bd=0, padx=10, pady=3,
+            command=self._rename_workflow,
+        )
+        rename_wf_btn.pack(side=tk.LEFT, padx=(8, 0))
+
         delete_wf_btn = tk.Button(
-            wf_actions, text="ðŸ—‘ Delete Workflow", font=("Segoe UI", 9),
+            wf_actions, text="🗑 Delete Workflow", font=("Segoe UI", 9),
             bg=COLORS["bg_input"], fg=COLORS["red"],
             activebackground=COLORS["red_dim"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=10, pady=3,
@@ -688,7 +744,7 @@ class AutoPromptGUI:
         self._steps_canvas.bind("<Enter>", lambda e: self._steps_canvas.bind_all("<MouseWheel>", _on_steps_mousewheel))
         self._steps_canvas.bind("<Leave>", lambda e: self._steps_canvas.unbind_all("<MouseWheel>"))
 
-        # â”€â”€ EXECUTION LOG â”€â”€
+        # ── EXECUTION LOG ──
         exec_outer = tk.Frame(content_pane, bg=COLORS["bg_mid"])
         content_pane.add(exec_outer, minsize=180)
 
@@ -698,20 +754,14 @@ class AutoPromptGUI:
         tk.Label(exec_header, text="EXECUTION LOG", font=("Segoe UI", 9, "bold"),
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT)
 
-        # Live AI status indicator
+        # Keep actions on their own full-width row. The old layout squeezed
+        # Run/Pause/Stop beside long status text, hiding controls on narrow windows.
         self._ai_status_var = tk.StringVar(value="")
-        self._ai_status_label = tk.Label(
-            exec_header, textvariable=self._ai_status_var,
-            font=("Segoe UI", 9, "bold"), bg=COLORS["bg_mid"], fg=COLORS["cyan"],
-        )
-        self._ai_status_label.pack(side=tk.LEFT, padx=(12, 0))
-
-        # Controls
-        ctrl_frame = tk.Frame(exec_header, bg=COLORS["bg_mid"])
-        ctrl_frame.pack(side=tk.RIGHT)
+        ctrl_frame = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        ctrl_frame.pack(fill=tk.X, padx=12, pady=(0, 4))
 
         self._run_btn = tk.Button(
-            ctrl_frame, text="â–¶  Run", font=("Segoe UI", 10, "bold"),
+            ctrl_frame, text="▶  Run", font=("Segoe UI", 10, "bold"),
             bg=COLORS["green_dim"], fg=COLORS["green"],
             activebackground=COLORS["green"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=14, pady=4,
@@ -720,7 +770,7 @@ class AutoPromptGUI:
         self._run_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self._pause_btn = tk.Button(
-            ctrl_frame, text="â¸ Pause", font=("Segoe UI", 10),
+            ctrl_frame, text="⏸ Pause", font=("Segoe UI", 10),
             bg=COLORS["bg_card"], fg=COLORS["yellow"],
             activebackground=COLORS["yellow"], activeforeground="#000000",
             relief="flat", bd=0, padx=14, pady=4,
@@ -730,7 +780,7 @@ class AutoPromptGUI:
         self._pause_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self._stop_btn = tk.Button(
-            ctrl_frame, text="â¹ Stop", font=("Segoe UI", 10),
+            ctrl_frame, text="⏹ Stop", font=("Segoe UI", 10),
             bg=COLORS["bg_card"], fg=COLORS["red"],
             activebackground=COLORS["red"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=14, pady=4,
@@ -746,28 +796,66 @@ class AutoPromptGUI:
             relief="flat", bd=0, padx=10, pady=4,
             command=self._clear_log,
         )
-        clear_btn.pack(side=tk.LEFT)
+        clear_btn.pack(side=tk.RIGHT)
 
-        # Loop Controls row
+        status_row = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        status_row.pack(fill=tk.X, padx=12, pady=(0, 3))
+        self._ai_status_label = tk.Label(
+            status_row, textvariable=self._ai_status_var,
+            font=("Segoe UI", 9, "bold"), bg=COLORS["bg_mid"], fg=COLORS["cyan"],
+            anchor="w", justify=tk.LEFT, wraplength=760,
+        )
+        self._ai_status_label.pack(fill=tk.X)
+
+        # Split loop settings across two rows so checkboxes remain visible at
+        # the app's supported minimum window width.
         loop_row = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
-        loop_row.pack(fill=tk.X, padx=12, pady=(0, 6))
+        loop_row.pack(fill=tk.X, padx=12, pady=(0, 2))
+        loop_options_row = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        loop_options_row.pack(fill=tk.X, padx=12, pady=(0, 6))
 
-        tk.Checkbutton(
-            loop_row, text="Auto Sync (Loop)", variable=self._loop_var,
+        self._github_row = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        tk.Label(
+            self._github_row, text="GitHub URL:", font=("Segoe UI", 8, "bold"),
+            bg=COLORS["bg_mid"], fg=COLORS["text_dim"],
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._github_url_var = tk.StringVar(value="")
+        self._github_url_entry = tk.Entry(
+            self._github_row, textvariable=self._github_url_var,
+            font=("Segoe UI", 8), bg=COLORS["bg_input"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", bd=0,
+        )
+        self._github_url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
+        self._git_pull_btn = tk.Button(
+            self._github_row, text="⬇ Pull", font=("Segoe UI", 8, "bold"),
+            bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat", bd=0, padx=9,
+            command=lambda: self._start_git_sync("pull"),
+        )
+        self._git_pull_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._git_push_btn = tk.Button(
+            self._github_row, text="⬆ Push", font=("Segoe UI", 8, "bold"),
+            bg=COLORS["bg_input"], fg=COLORS["green"], relief="flat", bd=0, padx=9,
+            command=lambda: self._start_git_sync("push"),
+        )
+        self._git_push_btn.pack(side=tk.LEFT)
+
+        self._loop_cb = tk.Checkbutton(
+            loop_row, text="Repeat workflow", variable=self._loop_var,
             bg=COLORS["bg_mid"], fg=COLORS["text"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
-            font=("Segoe UI", 9, "bold")
-        ).pack(side=tk.LEFT)
+            font=("Segoe UI", 9, "bold"), command=self._on_loop_toggle
+        )
+        self._loop_cb.pack(side=tk.LEFT)
 
-        tk.Checkbutton(
-            loop_row, text="Auto OCR Click", variable=self._use_ocr_var,
+        self._use_ocr_cb = tk.Checkbutton(
+            loop_options_row, text="Auto OCR Click", variable=self._use_ocr_var,
             bg=COLORS["bg_mid"], fg=COLORS["accent"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
             font=("Segoe UI", 8, "bold")
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        )
 
         self._refresh_step_cb = tk.Checkbutton(
-            loop_row, text="ðŸ”„ Refresh on Step", variable=self._refresh_step_var,
+            loop_options_row, text="🔄 Refresh on Step", variable=self._refresh_step_var,
             bg=COLORS["bg_mid"], fg=COLORS["yellow"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
             font=("Segoe UI", 8, "bold"),
@@ -775,7 +863,7 @@ class AutoPromptGUI:
         )
 
         self._auto_rotate_cb = tk.Checkbutton(
-            loop_row, text="ðŸ”€ Auto-Switch Model", variable=self._auto_rotate_var,
+            loop_options_row, text="🔀 Auto-Switch Model", variable=self._auto_rotate_var,
             bg=COLORS["bg_mid"], fg=COLORS["cyan"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
             font=("Segoe UI", 8, "bold"),
@@ -783,22 +871,31 @@ class AutoPromptGUI:
         )
 
         self._auto_republish_cb = tk.Checkbutton(
-            loop_row, text="ðŸš€ Auto-Publish on Completion", variable=self._auto_republish_var,
+            loop_options_row, text="🚀 Auto-Publish on Completion", variable=self._auto_republish_var,
             bg=COLORS["bg_mid"], fg=COLORS["green"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
             font=("Segoe UI", 8, "bold"),
             command=self._on_auto_republish_toggle
         )
 
-        tk.Checkbutton(
-            loop_row, text="ðŸ›¸ Context Agent", variable=self._context_agent_var,
+        self._context_agent_cb = tk.Checkbutton(
+            loop_options_row, text="🛸 Context Agent", variable=self._context_agent_var,
             bg=COLORS["bg_mid"], fg=COLORS["cyan"],
             selectcolor=COLORS["bg_dark"], activebackground=COLORS["bg_mid"],
             font=("Segoe UI", 9, "bold"),
             command=self._on_context_agent_toggle
-        ).pack(side=tk.RIGHT, padx=(12, 0))
+        )
+        self._context_agent_cb.pack(side=tk.LEFT, padx=(8, 0))
+        # Workflow steps are intentionally sent exactly as authored. Context
+        # injection is not implemented for this control, so don't present it
+        # as an active workflow feature.
+        self._context_agent_cb.configure(
+            state=tk.DISABLED,
+            text="🛸 Context Agent (not applied to workflow steps)",
+            disabledforeground=COLORS["text_dim"],
+        )
 
-        tk.Label(loop_row, text="Interval (min):", font=("Segoe UI", 9),
+        tk.Label(loop_row, text="Interval after full run (min):", font=("Segoe UI", 9),
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(12, 4))
         
         tk.Entry(
@@ -808,8 +905,8 @@ class AutoPromptGUI:
             relief="flat", bd=0, justify="center"
         ).pack(side=tk.LEFT, ipady=2)
 
-        # Stop every X steps field
-        tk.Label(loop_row, text="Stop every X steps:", font=("Segoe UI", 9),
+        # Checkpoint pauses only after X successful steps have completed.
+        tk.Label(loop_row, text="Pause after X completed steps:", font=("Segoe UI", 9),
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(20, 4))
         
         tk.Entry(
@@ -823,7 +920,8 @@ class AutoPromptGUI:
                  bg=COLORS["bg_mid"], fg=COLORS["text_muted"]).pack(side=tk.LEFT, padx=(4, 0))
 
         # Progress bar
-        prog_frame = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        self._progress_frame = tk.Frame(exec_outer, bg=COLORS["bg_mid"])
+        prog_frame = self._progress_frame
         prog_frame.pack(fill=tk.X, padx=12, pady=(0, 4))
         self._progress_var = tk.DoubleVar(value=0)
         self._progress_bar = ttk.Progressbar(
@@ -869,7 +967,7 @@ class AutoPromptGUI:
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=12)
 
         self._editor_status = tk.Label(
-            status_bar, text="âš¡ Antigravity", font=("Segoe UI", 8, "bold"),
+            status_bar, text="⚡ Antigravity IDE", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_mid"], fg=COLORS["accent"],
         )
         self._editor_status.pack(side=tk.RIGHT, padx=12)
@@ -880,15 +978,15 @@ class AutoPromptGUI:
         )
         self._chatbot_status_label.pack(side=tk.RIGHT, padx=(0, 12))
 
-        # â”€â”€ AI CHAT PANEL (initially hidden) â”€â”€
+        # ── AI CHAT PANEL (initially hidden) ──
         self._chat_panel = tk.Frame(self.root, bg=COLORS["bg_card"], width=340)
-        # Not packed yet â€” toggled by _toggle_chat_panel
+        # Not packed yet — toggled by _toggle_chat_panel
 
         # Chat panel header
         chat_header = tk.Frame(self._chat_panel, bg=COLORS["bg_mid"])
         chat_header.pack(fill=tk.X)
 
-        tk.Label(chat_header, text="ðŸ¤– AI Assistant", font=("Segoe UI", 11, "bold"),
+        tk.Label(chat_header, text="🤖 AI Assistant", font=("Segoe UI", 11, "bold"),
                  bg=COLORS["bg_mid"], fg=COLORS["text"]).pack(side=tk.LEFT, padx=12, pady=8)
 
         self._chat_status_var = tk.StringVar(value=self.chatbot.status_text)
@@ -896,7 +994,7 @@ class AutoPromptGUI:
                  bg=COLORS["bg_mid"], fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(0, 8), pady=8)
 
         tk.Button(
-            chat_header, text="ðŸ—‘", font=("Segoe UI", 9),
+            chat_header, text="🗑", font=("Segoe UI", 9),
             bg=COLORS["bg_mid"], fg=COLORS["text_dim"],
             activebackground=COLORS["bg_hover"],
             relief="flat", bd=0, padx=6,
@@ -908,7 +1006,7 @@ class AutoPromptGUI:
         actions_frame.pack(fill=tk.X, padx=8, pady=(6, 4))
 
         tk.Button(
-            actions_frame, text="âœ¨ Generate Workflow", font=("Segoe UI", 8, "bold"),
+            actions_frame, text="✨ Generate Workflow", font=("Segoe UI", 8, "bold"),
             bg=COLORS["green_dim"], fg=COLORS["green"],
             activebackground=COLORS["green"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=8, pady=3,
@@ -916,7 +1014,7 @@ class AutoPromptGUI:
         ).pack(side=tk.LEFT, padx=(0, 4))
 
         tk.Button(
-            actions_frame, text="ðŸ”§ Refine Step", font=("Segoe UI", 8, "bold"),
+            actions_frame, text="🔧 Refine Step", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["accent"],
             activebackground=COLORS["accent"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=8, pady=3,
@@ -924,7 +1022,7 @@ class AutoPromptGUI:
         ).pack(side=tk.LEFT, padx=(4, 4))
 
         tk.Button(
-            actions_frame, text="âœ¨ Suggest", font=("Segoe UI", 8, "bold"),
+            actions_frame, text="✨ Suggest", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["green"],
             activebackground=COLORS["green"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=8, pady=3,
@@ -932,7 +1030,7 @@ class AutoPromptGUI:
         ).pack(side=tk.LEFT, padx=(0, 4))
 
         tk.Button(
-            actions_frame, text="ðŸ“‹ Sync", font=("Segoe UI", 8, "bold"),
+            actions_frame, text="📋 Sync", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["purple"],
             activebackground=COLORS["purple"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=8, pady=3,
@@ -940,7 +1038,7 @@ class AutoPromptGUI:
         ).pack(side=tk.LEFT, padx=(0, 6))
 
         tk.Checkbutton(
-            actions_frame, text="ðŸ”„ Auto-Pilot", variable=self._auto_pilot_var,
+            actions_frame, text="🔄 Auto-Pilot", variable=self._auto_pilot_var,
             font=("Segoe UI", 8), bg=COLORS["bg_card"], fg=COLORS["text_dim"],
             activebackground=COLORS["bg_card"], activeforeground=COLORS["text"],
             selectcolor=COLORS["bg_input"], bd=0
@@ -987,7 +1085,7 @@ class AutoPromptGUI:
         self._chat_input.insert("1.0", "")
 
         send_chat_btn = tk.Button(
-            chat_input_frame, text="Send  âž¤", font=("Segoe UI", 9, "bold"),
+            chat_input_frame, text="Send  ➤", font=("Segoe UI", 9, "bold"),
             bg=COLORS["accent"], fg="#ffffff",
             activebackground=COLORS["accent_hover"], activeforeground="#ffffff",
             relief="flat", bd=0, padx=14, pady=4,
@@ -996,22 +1094,22 @@ class AutoPromptGUI:
         send_chat_btn.pack(side=tk.RIGHT)
 
         tk.Button(
-            chat_input_frame, text="âœ¨ Load Steps", font=("Segoe UI", 8),
+            chat_input_frame, text="✨ Load Steps", font=("Segoe UI", 8),
             bg=COLORS["bg_input"], fg=COLORS["accent"],
             activebackground=COLORS["bg_hover"],
             relief="flat", bd=0, padx=8,
             command=self._on_manual_load_steps,
         ).pack(side=tk.RIGHT, padx=4)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # CANVAS HELPERS
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _on_canvas_resize(self, event):
         self._steps_canvas.itemconfig(self._steps_canvas_window, width=event.width)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # SIDEBAR
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _populate_workflow_list(self):
         for child in self._sidebar_list_frame.winfo_children():
             child.destroy()
@@ -1111,18 +1209,27 @@ class AutoPromptGUI:
             if previous_name:
                 self._capture_workflow_target(previous_name)
             self._active_workflow = self._all_workflows[name]
-            target = self._workflow_target_settings.get(name)
-            if target:
-                editor_key = target.get("editor", "antigravity")
-                self._editor_display_var.set(self._editor_display_by_key.get(editor_key, self._editor_display_options[0]))
-                self._mode_var.set(target.get("mode", "auto_interact" if editor_key == "google_ai_studio" else "clipboard"))
-                self._project_var.set(target.get("project_path", str(Path.cwd())))
-                if target.get("browser_url"):
-                    self.bridge.detected_browser_url = target.get("browser_url")
-            elif name == "iPortfolio":
-                iport_url = "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91?showPreview=true&showAssistant=true"
-                self.bridge.detected_browser_url = iport_url
-                self._project_var.set(iport_url)
+            self._last_workflow_name = name
+            target = self._workflow_target_settings.get(name, {})
+            studio_url = self._studio_url_for_workflow(name)
+            editor_key = self._normalize_editor_key(
+                target.get("editor", self._default_editor_key)
+            )
+            self._editor_display_var.set(
+                self._editor_display_by_key.get(editor_key, self._editor_display_options[0])
+            )
+            self._mode_var.set(self._normalize_mode(target.get("mode", self._default_mode)))
+            self._project_var.set(target.get("project_path", self._default_project_path))
+            if self._project_var.get().startswith(STUDIO_HOME):
+                if target:
+                    target.setdefault("browser_url", studio_url)
+                elif not previous_name and self._get_selected_editor_key() == "google_ai_studio":
+                    # A settings file from before per-workflow URLs used a single
+                    # project path for the first selected workflow.
+                    studio_url = self._project_var.get()
+                    self._workflow_target_settings.setdefault(name, {})["browser_url"] = studio_url
+                self._project_var.set(self._default_project_path)
+            self._studio_url_var.set(studio_url)
             self._on_editor_change()
             self.bridge.mode = self._mode_var.get()
             existing_engine = self.engines.get(name)
@@ -1132,9 +1239,6 @@ class AutoPromptGUI:
                 existing_bridge.mode = self._mode_var.get()
                 if existing_bridge.editor != "google_ai_studio":
                     existing_bridge.project_path = self._project_var.get() or Path.cwd()
-                else:
-                    if target and target.get("browser_url"):
-                        existing_bridge.detected_browser_url = target.get("browser_url")
             self._wf_title_label.config(text=self._active_workflow.name)
             self._wf_desc_label.config(text=self._active_workflow.description)
             self._render_steps()
@@ -1149,15 +1253,54 @@ class AutoPromptGUI:
         entry = self._workflow_target_settings.get(wf_name, {})
         editor_key = self._get_selected_editor_key()
         entry["editor"] = editor_key
-        entry["mode"] = self._mode_var.get()
+        entry["mode"] = self._normalize_mode(self._mode_var.get())
         entry["project_path"] = self._project_var.get()
-        if editor_key == "google_ai_studio":
-            url = getattr(self.bridge, "detected_browser_url", "")
-            if not url and wf_name == "iPortfolio":
-                url = "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91?showPreview=true&showAssistant=true"
-            if url:
-                entry["browser_url"] = url
         self._workflow_target_settings[wf_name] = entry
+
+    def _studio_url_for_workflow(self, wf_name: str) -> str:
+        target = self._workflow_target_settings.get(wf_name, {})
+        # Earlier versions sometimes saved the Studio address in the folder field.
+        legacy_path = target.get("project_path", "")
+        if not isinstance(legacy_path, str) or not legacy_path.startswith(STUDIO_HOME):
+            legacy_path = ""
+        return target.get("browser_url") or legacy_path or (
+            LEGACY_PORTFOLIO_URL if wf_name == "iPortfolio" else STUDIO_HOME
+        )
+
+    def _save_studio_url(self, *, for_connect=False) -> Optional[str]:
+        if not self._active_workflow:
+            messagebox.showwarning("Select a workflow", "Select a workflow to configure its Studio URL.")
+            return None
+
+        wf_name = self._active_workflow.name
+        if self._studio_target_busy(wf_name):
+            return None
+        if not get_playwright_manager:
+            self._log_studio_connection_failure(wf_name, f"The browser engine could not load. {_studio_import_error}")
+            return None
+        try:
+            url = normalize_ai_studio_url(self._studio_url_var.get())
+        except ValueError as exc:
+            messagebox.showerror("Invalid Studio URL", str(exc))
+            self._studio_url_entry.focus_set()
+            return None
+
+        self._capture_workflow_target(wf_name)
+        target = self._workflow_target_settings[wf_name]
+        previous = target.get("browser_url")
+        target["browser_url"] = url
+        if not self._save_settings():
+            if previous is None:
+                target.pop("browser_url", None)
+            else:
+                target["browser_url"] = previous
+            return None
+        self._studio_url_var.set(url)
+        self._get_bridge(wf_name).configured_browser_url = url
+        if not for_connect:
+            self._log(f"[{wf_name}] Studio URL saved. Click Connect / Open Studio to open it.", "success")
+            self._start_connection_monitor()
+        return url
 
     def _show_unhide_dialog(self):
         if not self.hidden_workflows:
@@ -1201,9 +1344,9 @@ class AutoPromptGUI:
         tk.Button(dialog, text="Close", font=("Segoe UI", 10), bg=COLORS["bg_input"], fg=COLORS["text"],
                   relief="flat", padx=20, pady=6, command=dialog.destroy).pack(pady=20)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # STEP EDITOR
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _render_steps(self):
         """Render all steps of the active workflow in the editor"""
         for child in self._steps_inner.winfo_children():
@@ -1219,7 +1362,7 @@ class AutoPromptGUI:
     def _create_step_card(self, index: int, step: WorkflowStep):
         """Create a single step card widget"""
         status_color = STATUS_COLORS.get(step.status, COLORS["text_muted"])
-        status_icon = STATUS_ICONS.get(step.status, "â—‹")
+        status_icon = STATUS_ICONS.get(step.status, "○")
 
         card = tk.Frame(self._steps_inner, bg=COLORS["bg_input"], bd=0,
                          highlightbackground=COLORS["border"], highlightthickness=1)
@@ -1233,7 +1376,7 @@ class AutoPromptGUI:
         tk.Label(header, text=status_icon, font=("Segoe UI", 10),
                  bg=COLORS["bg_input"], fg=status_color).pack(side=tk.LEFT, padx=(0, 6))
 
-        # Step name â€” editable
+        # Step name — editable
         name_var = tk.StringVar(value=step.name)
         name_entry = tk.Entry(
             header, textvariable=name_var,
@@ -1246,9 +1389,9 @@ class AutoPromptGUI:
 
         # Step success/failure badges
         if getattr(step, "success_count", 0) > 0 or getattr(step, "failure_count", 0) > 0:
-            badge_text = f"âœ…{step.success_count}"
+            badge_text = f"✅{step.success_count}"
             if step.failure_count > 0:
-                badge_text += f" âŒ{step.failure_count}"
+                badge_text += f" ❌{step.failure_count}"
             tk.Label(
                 header, text=badge_text,
                 font=("Segoe UI", 8, "bold"),
@@ -1284,9 +1427,35 @@ class AutoPromptGUI:
         btn_frame = tk.Frame(header, bg=COLORS["bg_input"])
         btn_frame.pack(side=tk.RIGHT, padx=(8, 0))
 
+        # Direct position editing lets a step jump to any place in the workflow.
+        # Workflow.move_step removes it from its old index and inserts it at the
+        # requested index, shifting the intervening steps automatically.
+        tk.Label(
+            btn_frame, text="Move to", font=("Segoe UI", 8),
+            bg=COLORS["bg_input"], fg=COLORS["text_dim"],
+        ).pack(side=tk.LEFT, padx=(0, 2))
+        position_var = tk.StringVar(value=str(index + 1))
+        position_entry = tk.Entry(
+            btn_frame, textvariable=position_var, width=3,
+            font=("Segoe UI", 8), bg=COLORS["bg_dark"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", justify="center",
+        )
+        position_entry.pack(side=tk.LEFT, padx=(0, 3))
+        position_entry.bind(
+            "<Return>",
+            lambda _event, i=index, v=position_var: self._move_step_to_position(i, v.get()),
+        )
+        tk.Button(
+            btn_frame, text="Move", font=("Segoe UI", 8),
+            bg=COLORS["bg_input"], fg=COLORS["cyan"],
+            activebackground=COLORS["bg_hover"], activeforeground=COLORS["cyan"],
+            relief="flat", bd=0, padx=4,
+            command=lambda i=index, v=position_var: self._move_step_to_position(i, v.get()),
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
         if index > 0:
             tk.Button(
-                btn_frame, text="â†‘", font=("Segoe UI", 9),
+                btn_frame, text="↑", font=("Segoe UI", 9),
                 bg=COLORS["bg_input"], fg=COLORS["text_dim"],
                 activebackground=COLORS["bg_hover"],
                 relief="flat", bd=0, padx=4,
@@ -1295,7 +1464,7 @@ class AutoPromptGUI:
 
         if index < len(self._active_workflow.steps) - 1:
             tk.Button(
-                btn_frame, text="â†“", font=("Segoe UI", 9),
+                btn_frame, text="↓", font=("Segoe UI", 9),
                 bg=COLORS["bg_input"], fg=COLORS["text_dim"],
                 activebackground=COLORS["bg_hover"],
                 relief="flat", bd=0, padx=4,
@@ -1303,7 +1472,7 @@ class AutoPromptGUI:
             ).pack(side=tk.LEFT)
 
         tk.Button(
-            btn_frame, text="âœ•", font=("Segoe UI", 9),
+            btn_frame, text="✕", font=("Segoe UI", 9),
             bg=COLORS["bg_input"], fg=COLORS["red"],
             activebackground=COLORS["red_dim"],
             relief="flat", bd=0, padx=4,
@@ -1312,7 +1481,7 @@ class AutoPromptGUI:
 
         # AI Refine Button
         tk.Button(
-            btn_frame, text="âœ¨ AI", font=("Segoe UI", 8, "bold"),
+            btn_frame, text="✨ AI", font=("Segoe UI", 8, "bold"),
             bg=COLORS["bg_input"], fg=COLORS["cyan"],
             activebackground=COLORS["bg_hover"], activeforeground=COLORS["cyan"],
             relief="flat", bd=0, padx=6,
@@ -1355,9 +1524,53 @@ class AutoPromptGUI:
             self._active_workflow.steps[index].enabled = enabled
 
     def _move_step(self, from_idx: int, to_idx: int):
-        if self._active_workflow:
-            self._active_workflow.move_step(from_idx, to_idx)
-            self._render_steps()
+        workflow = self._active_workflow
+        if not workflow:
+            return
+
+        engine = self.engines.get(workflow.name)
+        if engine and engine.is_running:
+            messagebox.showinfo("Workflow Running", "Stop or finish this workflow before reordering its steps.")
+            return
+
+        if not (0 <= from_idx < len(workflow.steps) and 0 <= to_idx < len(workflow.steps)):
+            return
+        if from_idx == to_idx:
+            return
+
+        workflow.move_step(from_idx, to_idx)
+        # Keep generic step labels aligned with the visible workflow order while
+        # preserving descriptive names such as "Review API contracts".
+        for position, step in enumerate(workflow.steps, start=1):
+            if re.fullmatch(r"Step\s+\d+", step.name.strip(), flags=re.IGNORECASE):
+                step.name = f"Step {position}"
+        self._render_steps()
+        self._log(
+            f"Moved '{workflow.steps[to_idx].name}' to position {to_idx + 1}.",
+            "info",
+        )
+        # Reordering is an explicit edit action, so persist it immediately.
+        self._save_current_workflow()
+
+    def _move_step_to_position(self, from_idx: int, position: str):
+        """Move a step to a one-based position in the current workflow."""
+        if not self._active_workflow:
+            return
+        try:
+            target_position = int(position.strip())
+        except (AttributeError, ValueError):
+            messagebox.showerror("Invalid Position", "Enter a whole-number step position.")
+            return
+
+        step_count = len(self._active_workflow.steps)
+        if not 1 <= target_position <= step_count:
+            messagebox.showerror(
+                "Invalid Position",
+                f"Choose a position from 1 to {step_count}.",
+            )
+            return
+
+        self._move_step(from_idx, target_position - 1)
 
     def _remove_step(self, index: int):
         if self._active_workflow:
@@ -1388,9 +1601,170 @@ class AutoPromptGUI:
         # Scroll to bottom
         self.root.after(100, lambda: self._steps_canvas.yview_moveto(1.0))
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # WORKFLOW CRUD
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
+    def _rename_workflow(self):
+        """Rename the selected workflow and persist it under the new name."""
+        workflow = self._active_workflow
+        if not workflow:
+            return
+
+        old_name = workflow.name
+        engine = self.engines.get(old_name)
+        if engine and engine.is_running:
+            messagebox.showinfo("Workflow Running", "Stop or finish this workflow before renaming it.")
+            return
+        if old_name in self._studio_connecting or old_name in self._studio_publishing:
+            messagebox.showinfo("Workflow Busy", "Wait for the current Studio operation to finish before renaming this workflow.")
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Rename Workflow")
+        dialog.geometry("420x180")
+        dialog.configure(bg=COLORS["bg_card"])
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        tk.Label(
+            dialog, text="New workflow name:", font=("Segoe UI", 10),
+            bg=COLORS["bg_card"], fg=COLORS["text"],
+        ).pack(padx=20, pady=(20, 4), anchor="w")
+        name_var = tk.StringVar(value=old_name)
+        name_entry = tk.Entry(
+            dialog, textvariable=name_var, font=("Segoe UI", 11),
+            bg=COLORS["bg_input"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat",
+        )
+        name_entry.pack(fill=tk.X, padx=20, ipady=4)
+        name_entry.focus_set()
+        name_entry.selection_range(0, tk.END)
+
+        def rename():
+            new_name = name_var.get().strip()
+            if not new_name:
+                messagebox.showerror("Invalid Name", "Enter a workflow name.", parent=dialog)
+                return
+            if any(char in '<>:"/\\|?*' for char in new_name) or new_name.endswith("."):
+                messagebox.showerror(
+                    "Invalid Name",
+                    'Workflow names cannot contain < > : " / \\ | ? * or end with a period.',
+                    parent=dialog,
+                )
+                return
+            if new_name == old_name:
+                dialog.destroy()
+                return
+
+            collision = next(
+                (name for name in self._all_workflows if name.casefold() == new_name.casefold() and name != old_name),
+                None,
+            )
+            if collision:
+                messagebox.showerror("Name Already Used", f"A workflow named '{collision}' already exists.", parent=dialog)
+                return
+
+            safe_name = new_name.lower().replace(" ", "_").replace("/", "_")
+            new_path = Path(self.WORKFLOW_SAVE_DIR) / f"workflow_{safe_name}.json"
+            old_path = Path(workflow.filepath).resolve() if workflow.filepath else None
+            if new_path.exists() and (old_path is None or new_path.resolve() != old_path):
+                messagebox.showerror(
+                    "Workflow File Exists",
+                    f"Cannot rename because this workflow file already exists:\n{new_path}",
+                    parent=dialog,
+                )
+                return
+
+            self._capture_workflow_target(old_name)
+            target_settings = self._workflow_target_settings.pop(old_name, None)
+            workflow.name = new_name
+            try:
+                new_saved_path = self.engine.save_workflow(workflow, self.WORKFLOW_SAVE_DIR)
+            except Exception as exc:
+                workflow.name = old_name
+                if target_settings is not None:
+                    self._workflow_target_settings[old_name] = target_settings
+                messagebox.showerror("Rename Failed", f"Could not save the renamed workflow:\n{exc}", parent=dialog)
+                return
+
+            # The workflow object is shared with the editor; update every name-keyed
+            # registry together so its target settings and bridge remain attached.
+            self._all_workflows.pop(old_name, None)
+            self._all_workflows[new_name] = workflow
+            if target_settings is not None:
+                self._workflow_target_settings[new_name] = target_settings
+
+            is_builtin = old_name in self.engine.builtin_workflows
+            if is_builtin:
+                # Keep the renamed copy as a saved workflow and hide the original
+                # built-in entry so it does not reappear beside the renamed copy.
+                if old_name not in self.hidden_workflows:
+                    self.hidden_workflows.append(old_name)
+            else:
+                self.hidden_workflows = [new_name if name == old_name else name for name in self.hidden_workflows]
+            self.pinned_workflows = [new_name if name == old_name else name for name in self.pinned_workflows]
+
+            bridge = self.bridges.pop(old_name, None)
+            if bridge is not None:
+                bridge.on_status_change = (
+                    lambda status, detail, name=new_name:
+                    self._on_workflow_bridge_status(name, status, detail)
+                )
+                self.bridges[new_name] = bridge
+
+            renamed_engine = self.engines.pop(old_name, None)
+            if renamed_engine is not None:
+                renamed_engine.on_step_start = lambda i, step, name=new_name: self._on_step_start(i, step, name)
+                renamed_engine.on_step_complete = lambda i, step, result, name=new_name: self._on_step_complete(i, step, result, name)
+                renamed_engine.on_error = lambda i, step, error, name=new_name: self._on_step_error(i, step, error, name)
+                renamed_engine.on_progress = lambda i, total, pct, name=new_name: self._on_progress(i, total, pct, name)
+                renamed_engine.on_workflow_done = lambda wf, status, name=new_name: self._on_workflow_done(wf, status, name)
+                renamed_engine.on_loop_wait = lambda remaining, name=new_name: self._on_loop_wait(remaining, name)
+                renamed_engine.on_step_retry = lambda i, step, count, limit, result, name=new_name: self._on_step_retry(i, step, count, limit, result, name)
+                renamed_engine.on_step_failure_recovery = lambda i, step, result, name=new_name: self._on_step_failure_recovery(i, step, result, name)
+                self.engines[new_name] = renamed_engine
+
+            self._destroy_workflow_overlay(old_name)
+            self._overlay = None
+            started_at = self._workflow_started_at.pop(old_name, None)
+            if started_at is not None:
+                self._workflow_started_at[new_name] = started_at
+            workflow.filepath = new_saved_path
+
+            # Remove the previous saved copy only when it belongs to the app's
+            # workflow directory. Imported files outside that directory are kept.
+            try:
+                save_dir = Path(self.WORKFLOW_SAVE_DIR).resolve()
+                if old_path and old_path != Path(new_saved_path).resolve() and old_path.parent == save_dir and old_path.is_file():
+                    old_path.unlink()
+            except OSError as exc:
+                self._log(f"Renamed workflow saved, but the old file could not be removed: {exc}", "warning")
+
+            self._wf_title_label.config(text=new_name)
+            self._populate_workflow_list()
+            self._update_ui_state()
+            self._save_settings()
+            self._log(f"Workflow renamed from '{old_name}' to '{new_name}'.", "success")
+            if is_builtin:
+                self._log(f"Original built-in '{old_name}' is hidden; the renamed copy is saved in workflows/.", "info")
+            dialog.destroy()
+
+        buttons = tk.Frame(dialog, bg=COLORS["bg_card"])
+        buttons.pack(fill=tk.X, padx=20, pady=18)
+        tk.Button(
+            buttons, text="Cancel", font=("Segoe UI", 9),
+            bg=COLORS["bg_input"], fg=COLORS["text_dim"],
+            activebackground=COLORS["bg_hover"], relief="flat", bd=0,
+            padx=14, pady=5, command=dialog.destroy,
+        ).pack(side=tk.RIGHT)
+        tk.Button(
+            buttons, text="Rename", font=("Segoe UI", 9, "bold"),
+            bg=COLORS["accent"], fg="#ffffff",
+            activebackground=COLORS["accent_hover"], relief="flat", bd=0,
+            padx=14, pady=5, command=rename,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+        dialog.bind("<Return>", lambda _event: rename())
+
     def _new_workflow(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("New Workflow")
@@ -1447,7 +1821,7 @@ class AutoPromptGUI:
             g_delay = float(global_delay_str)
             for step in self._active_workflow.steps:
                 step.delay_after = g_delay
-            self._log(f"âš¡ Applied global delay {g_delay}s to all steps in '{self._active_workflow.name}'.", "info")
+            self._log(f"⚡ Applied global delay {g_delay}s to all steps in '{self._active_workflow.name}'.", "info")
             self._render_steps()
         except ValueError:
             messagebox.showerror("Error", "Invalid delay value.")
@@ -1522,9 +1896,9 @@ class AutoPromptGUI:
 
         self._populate_workflow_list()
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # VARIABLES EDITOR
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _edit_variables(self):
         if not self._active_workflow:
             return
@@ -1579,9 +1953,9 @@ class AutoPromptGUI:
                    relief="flat", bd=0, padx=20, pady=6,
                    command=save).pack(pady=20)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # EXECUTION
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
 
     def _get_engine(self, wf_name=None):
         if wf_name is None:
@@ -1597,6 +1971,7 @@ class AutoPromptGUI:
             e.on_loop_wait = lambda remaining, w=wf_name: self._on_loop_wait(remaining, w)
             e.on_step_retry = lambda i, s, rc, rl, res, w=wf_name: self._on_step_retry(i, s, rc, rl, res, w)
             e.on_step_failure_recovery = lambda i, s, res, w=wf_name: self._on_step_failure_recovery(i, s, res, w)
+            e.on_auto_pause = lambda completed, w=wf_name: self._on_engine_auto_pause(completed, w)
             
             b = self._get_bridge(wf_name)
             e.send_prompt_fn = b.send_prompt
@@ -1609,31 +1984,18 @@ class AutoPromptGUI:
             wf_name = self._active_workflow.name
         if wf_name not in self.bridges:
             target = self._workflow_target_settings.get(wf_name, {})
-            editor_key = target.get("editor", self._get_selected_editor_key())
-            project_path = target.get("project_path", self._project_var.get() if hasattr(self, "_project_var") else None)
+            editor_key = self._normalize_editor_key(target.get("editor", self._default_editor_key))
+            project_path = target.get("project_path", self._default_project_path)
             b = EditorBridge(
                 project_path=project_path,
                 editor=editor_key,
                 browser_session_id=f"workflow:{wf_name}",
             )
-            b.mode = target.get("mode", self._mode_var.get() if hasattr(self, "_mode_var") else "clipboard")
+            b.mode = self._normalize_mode(target.get("mode", self._default_mode))
             b.on_status_change = lambda status, detail, name=wf_name: self._on_workflow_bridge_status(name, status, detail)
-            # Set the workflow-specific browser URL so Playwright navigates to the right page
-            browser_url = target.get("browser_url", "")
-            if not browser_url and wf_name == "iPortfolio":
-                browser_url = "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91?showPreview=true&showAssistant=true"
-            if browser_url:
-                b.detected_browser_url = browser_url
+            browser_url = self._studio_url_for_workflow(wf_name)
+            b.configured_browser_url = browser_url if browser_url != STUDIO_HOME or target.get("browser_url") else ""
             self.bridges[wf_name] = b
-        else:
-            # Refresh the URL on existing bridge in case it changed
-            b = self.bridges[wf_name]
-            target = self._workflow_target_settings.get(wf_name, {})
-            browser_url = target.get("browser_url", "")
-            if not browser_url and wf_name == "iPortfolio":
-                browser_url = "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91?showPreview=true&showAssistant=true"
-            if browser_url:
-                b.detected_browser_url = browser_url
         return self.bridges[wf_name]
 
 
@@ -1642,24 +2004,115 @@ class AutoPromptGUI:
             self._start_selected_workflow()
         except Exception as e:
             logger.exception("Workflow could not be started")
-            self._log(f"âŒ Workflow start failed: {type(e).__name__}: {e}", "error")
+            self._log(f"❌ Workflow start failed: {type(e).__name__}: {e}", "error")
             self._status_var.set("Could not start workflow")
             if self._active_workflow:
                 self._destroy_workflow_overlay(self._active_workflow.name)
             self._update_ui_state()
             messagebox.showerror("Workflow error", f"The workflow could not start:\n\n{e}")
 
+    @staticmethod
+    def _bind_workflow_project_target(bridge, workflow, editor_key, project_path):
+        """Bind the selected workflow bridge and prompt variables to one target."""
+        if editor_key == "google_ai_studio":
+            bridge.project_path = Path.cwd()
+            bridge.use_autopilot_context = False
+            workflow.variables["project_path"] = "this workspace"
+            return
+
+        if project_path is None:
+            raise ValueError("A local project folder is required for this editor.")
+        resolved = Path(project_path).expanduser().resolve()
+        bridge.project_path = resolved
+        bridge_path = Path(bridge.project_path).expanduser().resolve()
+        if bridge_path != resolved:
+            raise RuntimeError(
+                f"Workflow target mismatch: selected {resolved}, but its editor bridge is bound to {bridge_path}."
+            )
+        workflow.variables["project_path"] = str(resolved)
+
+    def _configure_workflow_context(self, bridge, editor_key):
+        """Keep each workflow submission limited to its authored step prompt."""
+        bridge.use_autopilot_context = False
+        if editor_key == "antigravity" and self._context_agent_var.get():
+            self._context_agent_var.set(False)
+            self._log(
+                "Context Agent turned off for Antigravity workflow: each authored step will be sent by itself and awaited before the next step.",
+                "warning",
+            )
+
     def _start_selected_workflow(self):
         if not self._active_workflow:
             messagebox.showinfo("Info", "No workflow selected.")
+            return
+
+        if self._git_operation_active:
+            self._log("Wait for the Git operation to finish before starting the workflow.", "warning")
             return
 
         if self._get_engine().is_running:
             messagebox.showinfo("Info", "A workflow is already running.")
             return
 
-        # Create Overlay (if enabled)
         wf_name = self._active_workflow.name
+        engine = self._get_engine(wf_name)
+        resume_step_index = engine.resume_step_index
+        editor_key = self._get_selected_editor_key()
+        bridge = self._get_bridge(wf_name)
+        bridge.editor = editor_key
+        if editor_key == "google_ai_studio" and self._studio_target_busy(wf_name):
+            return
+
+        # AI Studio automation must have a verified DOM attachment before Run.
+        # Do not silently open a second browser or start steps that cannot be sent.
+        if editor_key == "google_ai_studio" and self._mode_var.get() == "auto_interact":
+            issue = self._studio_unsaved_url_issue(wf_name)
+            if not issue:
+                try:
+                    if not get_playwright_manager:
+                        raise RuntimeError(f"The browser engine could not load. {_studio_import_error}")
+                    pw = get_playwright_manager(bridge.browser_session_id)
+                    if not pw.is_connected():
+                        pw.connect_cdp(create_if_missing=False, url=bridge.configured_browser_url or None)
+                    state = self._studio_chat_status(pw, bridge.configured_browser_url)
+                    if state.get("wrong_target"):
+                        issue = "Click Connect / Open Studio to open the URL saved for this workflow."
+                    elif state.get("requires_login"):
+                        issue = "Sign in to Google AI Studio in the connected browser, then try Run again."
+                    elif not state.get("is_ai_studio"):
+                        issue = "Click Connect / Open Studio to connect to this workflow's Studio URL."
+                    elif not state.get("chat_ready"):
+                        issue = "Open the Build chat in the connected Studio tab and wait for the prompt box, then try Run again."
+                except Exception as exc:
+                    issue = str(exc)
+
+            if issue:
+                self._log(f"Cannot start AI Studio workflow: {issue}", "error")
+                self._status_var.set("AI Studio browser is not ready")
+                messagebox.showwarning("AI Studio is not ready", issue)
+                return
+
+        selected_project_path = None
+        if editor_key != "google_ai_studio":
+            try:
+                configured_project_path = self._project_var.get().strip()
+                if not configured_project_path:
+                    raise ValueError("Choose a project folder for this workflow before starting it.")
+                selected_project_path = Path(configured_project_path).expanduser().resolve()
+                if not selected_project_path.is_dir():
+                    raise ValueError(f"Project folder does not exist: {selected_project_path}")
+            except (OSError, ValueError) as exc:
+                self._log(f"Cannot start workflow: {exc}", "error")
+                messagebox.showerror("Project folder is invalid", str(exc))
+                return
+            self._project_var.set(str(selected_project_path))
+
+        # A workflow owns its own EditorBridge. Always bind the exact path and
+        # mode selected in this workflow's controls before any prompt is sent.
+        bridge.mode = self._normalize_mode(self._mode_var.get())
+        self._bind_workflow_project_target(bridge, self._active_workflow, editor_key, selected_project_path)
+
+        # Create Overlay (if enabled)
         old_overlay = self._overlays.pop(wf_name, None)
         if old_overlay is not None:
             old_overlay.destroy()
@@ -1670,65 +2123,64 @@ class AutoPromptGUI:
             self._overlay = overlay
 
         # Update bridge settings
-        editor_key = self._get_selected_editor_key()
-        self._get_bridge().editor = editor_key
-        self._get_bridge().mode = self._mode_var.get()
-        self._get_bridge().refresh_before_step = self._refresh_step_var.get()
-        self._get_bridge().auto_rotate_model = self._auto_rotate_var.get()
-        self._get_bridge().auto_republish_test = self._auto_republish_var.get()
-        self._get_bridge().use_ocr_click = self._use_ocr_var.get()
-        self._get_bridge().use_autopilot_context = self._context_agent_var.get()
+        bridge.editor = editor_key
+        self._refresh_step_var.set(False)
+        bridge.refresh_before_step = False
+        bridge.auto_rotate_model = self._auto_rotate_var.get()
+        bridge.auto_republish_test = self._auto_republish_var.get()
+        bridge.use_ocr_click = bool(self._use_ocr_var.get()) and self._ocr_click_supported()
+        # Multi-step workflows submit the authored step verbatim and wait for
+        # its response before advancing. Do not prepend README/Git context.
+        self._configure_workflow_context(bridge, editor_key)
+        engine.auto_retry_failed_steps = editor_key not in ("google_ai_studio", "antigravity")
+        if editor_key == "google_ai_studio":
+            self._log("AI Studio uses DOM-only input and completion checks; page errors stop the step without OCR or blind retries.", "info")
+        elif editor_key == "antigravity":
+            self._log("Antigravity is focused and the iCampus_Website project/chat is verified before each prompt. Each step waits for its reply; failed steps are not auto-retried.", "info")
+            self._log("Antigravity completion uses the live stop control and response state; Auto OCR Click is not used.", "info")
 
         if editor_key == "google_ai_studio":
-            # Google AI Studio is cloud/browser-based; NO local project folder needed or checked!
-            self._get_bridge().project_path = Path.cwd()
-            self._get_bridge().use_autopilot_context = False  # NEVER scan disk for web studio!
-            self._active_workflow.variables.setdefault("project_path", "this workspace")
-        else:
-            proj_str = self._project_var.get().strip()
-            try:
-                self._get_bridge().project_path = Path(proj_str) if proj_str else Path.cwd()
-            except Exception:
-                self._get_bridge().project_path = Path.cwd()
-            if proj_str:
-                self._active_workflow.variables.setdefault("project_path", proj_str)
+            # Google AI Studio is cloud/browser-based; never scan local project files.
+            bridge.use_autopilot_context = False
 
-        self._log(f"â–¶ Starting workflow: {self._active_workflow.name}", "info")
-        self._log(f"  Editor: {self._get_bridge().editor_display_name}  |  Mode: {self._get_bridge().mode}", "dim")
+        self._capture_workflow_target(wf_name)
+
+        if resume_step_index is not None:
+            self._log(
+                f"▶ Resuming workflow at Step {resume_step_index + 1}: {self._active_workflow.steps[resume_step_index].name}",
+                "warning",
+            )
+        else:
+            self._log(f"▶ Starting workflow: {self._active_workflow.name}", "info")
+        self._log(f"  Editor: {bridge.editor_display_name}  |  Mode: {bridge.mode}", "dim")
 
         # Wire up the correct send function based on mode
-        if self._get_bridge().mode == "auto_interact":
-            if self._get_bridge().editor == "clipboard":
+        if bridge.mode == "auto_interact":
+            if bridge.editor == "clipboard":
                 # Special Case: Clipboard target + Auto-Interaction = Internal AI
                 if not self.chatbot.is_ready:
-                    messagebox.showerror("Error", "No-Cost AI Chatbot not ready.")
+                    messagebox.showerror("Error", "The AI assistant is not ready. Check the selected provider and its API key in Settings.")
                     self._destroy_workflow_overlay(wf_name)
                     self._status_var.set("Ready")
                     self._update_ui_state()
                     return
                 
-                self._get_engine().send_and_wait_fn = self.chatbot.send_message_blocking
-                self._get_engine().send_prompt_fn = None
-                self._log("  ðŸ¤– Smart Routing: sending prompt directly to Internal AI (Pollinations)", "info")
+                engine.send_and_wait_fn = self.chatbot.send_message_blocking
+                engine.send_prompt_fn = None
+                self._log("  🤖 Smart Routing: sending prompt directly to Internal AI (Pollinations)", "info")
                 if not self._chat_panel_visible:
                     self._toggle_chat_panel()
             else:
                 # Standard Case: External Editor + Auto-Interaction
                 if editor_key == "google_ai_studio" and get_playwright_manager:
-                    try:
-                        pw = get_playwright_manager(self._get_bridge().browser_session_id)
-                        if not pw.is_connected():
-                            pw.connect_cdp()
-                        if pw.is_connected():
-                            self._log("  ðŸŸ¢ Playwright DOM Engine Active: workflow-isolated AI Studio chat tab", "success")
-                    except Exception as e:
-                        logger.debug(f"Playwright CDP check: {e}")
+                    self._log("  🟢 Playwright DOM Engine Active: connected AI Studio chat verified before Run", "success")
 
-                self._get_engine().send_and_wait_fn = lambda p, c="", wf=self._active_workflow.name: self._send_external_with_logging(p, c, wf_name=wf)
-                self._get_engine().send_prompt_fn = None
-                self._log(f"  ðŸ¤– Smart Routing: will type into {self._get_bridge().editor_display_name} + wait for completion", "info")
+                engine.send_and_wait_fn = lambda p, c="", wf=self._active_workflow.name: self._send_external_with_logging(p, c, wf_name=wf)
+                engine.send_prompt_fn = None
+                self._log(f"  🤖 Smart Routing: will type into {bridge.editor_display_name} + wait for completion", "info")
         else:
-            self._get_engine().send_and_wait_fn = None
+            engine.send_and_wait_fn = None
+            engine.send_prompt_fn = bridge.send_prompt
             
 
         # Keep Run available so another workflow can start while this one is active.
@@ -1741,37 +2193,53 @@ class AutoPromptGUI:
             except ValueError:
                 pass
 
-        if self._get_bridge().mode == "auto_interact" and global_delay is not None and global_delay > 10.0:
-            self._log(f"âš¡ Smart Auto-Interact: AI completion is detected from the editor state. Bypassing the {global_delay}s blind delay.", "info")
+        if bridge.mode == "auto_interact" and global_delay is not None and global_delay > 10.0:
+            self._log(f"⚡ Smart Auto-Interact: AI completion is detected from the editor state. Bypassing the {global_delay}s blind delay.", "info")
             global_delay = 0.0
             self._global_delay_var.set("0")
             self._save_settings()
 
-        for step in self._active_workflow.steps:
-            step.status = "pending"
-        
         # Set global delay override in engine instead of mutating steps
-        self._get_engine().global_delay_override = global_delay
+        engine.global_delay_override = global_delay
         
         self._render_steps()
 
         # Update loop and stop settings
-        self._get_engine().loop_mode = self._loop_var.get()
-        self._get_engine()._steps_since_last_stop = 0
+        engine.loop_mode = self._loop_var.get()
+        engine._steps_since_last_stop = 0
         try:
             mins = float(self._loop_interval_var.get())
-            self._get_engine().loop_interval = max(0.1, mins * 60.0)
+            engine.loop_interval = max(0.1, mins * 60.0)
         except ValueError:
-            self._get_engine().loop_interval = 120.0
+            engine.loop_interval = 120.0
 
         try:
             stop_val = int(self._stop_every_x_var.get().strip())
-            self._get_engine().stop_every_x = max(0, stop_val)
+            engine.stop_every_x = max(0, stop_val)
         except ValueError:
-            self._get_engine().stop_every_x = 0
+            engine.stop_every_x = 0
+            self._stop_every_x_var.set("0")
+            self._log("Invalid checkpoint value; automatic pause is disabled (use 0 or a positive whole number).", "warning")
+
+        if engine.loop_mode:
+            self._log(
+                "Timed repeat is separate from Auto-Interact: every step still waits for its response; "
+                "the interval starts only after the full workflow succeeds.",
+                "info",
+            )
+        if editor_key == "antigravity" and engine.stop_every_x > 0:
+            self._log(
+                f"Checkpoint enabled: pause after {engine.stop_every_x} successful steps; "
+                "Resume continues at the next step.",
+                "info",
+            )
 
         # Start!
-        self._get_engine().start(self._active_workflow)
+        bridge.reset_cancel_wait()
+        if hasattr(bridge, "begin_workflow"):
+            bridge.begin_workflow(resume=resume_step_index is not None)
+        self._workflow_started_at[wf_name] = time.monotonic()
+        engine.start(self._active_workflow)
         self._capture_workflow_target(self._active_workflow.name)
         self._save_settings()
         self._update_ui_state()
@@ -1780,24 +2248,28 @@ class AutoPromptGUI:
     def _pause_resume(self):
         if self._get_engine().is_paused:
             self._get_engine().resume()
-            self._pause_btn.config(text="â¸ Pause")
+            self._pause_btn.config(text="⏸ Pause")
             self._status_var.set("Running...")
-            self._log("â–¶ Resumed", "info")
+            self._log("▶ Resumed", "info")
         else:
             self._get_engine().pause()
-            self._pause_btn.config(text="â–¶ Resume")
+            self._pause_btn.config(text="▶ Resume")
             self._status_var.set("Paused")
-            self._log("â¸ Paused", "warning")
+            self._log("⏸ Paused", "warning")
 
     def _stop_workflow(self, wf_name=None):
         if wf_name is None:
             wf_name = self._active_workflow.name if self._active_workflow else None
         if not wf_name:
             return
-        self._get_engine(wf_name).cancel()
+        engine = self._get_engine(wf_name)
+        if not engine.is_running:
+            return
+        engine.cancel()
         self._get_bridge(wf_name).cancel_wait()
-        self._log(f"â¹ Cancelling workflow '{wf_name}'...", "warning")
-        self._destroy_workflow_overlay(wf_name)
+        if wf_name == (self._active_workflow.name if self._active_workflow else None):
+            self._stop_btn.config(text="⏹ Stopping…", state="disabled")
+        self._log(f"⏹ Cancelling workflow '{wf_name}'...", "warning")
 
     def _destroy_workflow_overlay(self, wf_name):
         overlay = self._overlays.pop(wf_name, None)
@@ -1809,9 +2281,9 @@ class AutoPromptGUI:
         if self._active_workflow and self._active_workflow.name == wf_name:
             self._overlay = None
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # ENGINE CALLBACKS (called from background thread)
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _send_external_with_logging(self, prompt: str, context: str = "", wf_name: str = None) -> str:
         """Helper to send prompt to external editor AND log it in internal chatbot history"""
         # Log to chatbot so the UI panel stays in sync as a 'summary' of conversation
@@ -1820,7 +2292,7 @@ class AutoPromptGUI:
             display_prompt = f"[Context: {context}]\n\n{prompt}"
         
         self.chatbot.add_history("user", prompt) # Keep it simple in history
-        self.root.after(0, self._append_chat, f"â†— Sending to {self._get_bridge(wf_name).editor_display_name}: {prompt}\n", "system")
+        self.root.after(0, self._append_chat, f"↗ Sending to {self._get_bridge(wf_name).editor_display_name}: {prompt}\n", "system")
         
         # Do the actual interaction
         result = self._get_bridge(wf_name).send_and_wait(prompt)
@@ -1833,13 +2305,19 @@ class AutoPromptGUI:
         """Called when a workflow run completes"""
         is_active = not wf_name or (self._active_workflow and self._active_workflow.name == wf_name)
         display_name = wf_name or workflow.name
+        started = self._workflow_started_at.get(display_name)
+        elapsed = max(0.0, time.monotonic() - started) if started is not None else None
+        elapsed_text = f" in {self._format_elapsed(elapsed)}" if elapsed is not None else ""
         if status == "looping":
             if is_active:
                 self.root.after(0, self._render_steps)
                 self.root.after(0, self._update_ui_state)
             self.root.after(0, self._populate_workflow_list)
-            self.root.after(0, self._log, f"Workflow '{display_name}' is waiting for its next loop.", "info")
+            self.root.after(0, self._log, f"Workflow '{display_name}' cycle completed{elapsed_text}; waiting for its next loop.", "info")
+            self._workflow_started_at[display_name] = time.monotonic()
             return
+
+        self._workflow_started_at.pop(display_name, None)
 
         if is_active:
             self.root.after(0, self._render_steps)
@@ -1848,10 +2326,10 @@ class AutoPromptGUI:
             self.root.after(0, self._destroy_workflow_overlay, wf_name)
         self.root.after(0, self._populate_workflow_list)
         log_status = "success" if status == "completed" else ("error" if status == "failed" or status.startswith("error") else "warning")
-        self.root.after(0, self._log, f"Workflow '{display_name}' {status}.", log_status)
+        self.root.after(0, self._log, f"Workflow '{display_name}' {status}{elapsed_text}.", log_status)
         
         if status == "completed":
-            self.root.after(0, lambda: self._append_chat(f"ðŸ Workflow '{workflow.name}' completed successfully!\n\n", "system"))
+            self.root.after(0, lambda: self._append_chat(f"🏁 Workflow '{workflow.name}' completed successfully!\n\n", "system"))
             bridge = self._get_bridge(wf_name)
             if bridge.editor == "google_ai_studio" and bridge.auto_republish_test:
                 self.root.after(1000, lambda name=wf_name: self._on_manual_republish(name))
@@ -1859,22 +2337,24 @@ class AutoPromptGUI:
             if is_active and self._auto_pilot_var.get():
                 self.root.after(1500, self._on_autopilot_next)
         elif status == "cancelled":
-            self.root.after(0, lambda: self._append_chat(f"â¹ï¸ Workflow '{workflow.name}' was cancelled.\n\n", "system"))
+            self.root.after(0, lambda: self._append_chat(f"⏹️ Workflow '{workflow.name}' was cancelled.\n\n", "system"))
         elif status == "failed" or status.startswith("error"):
-            self.root.after(0, lambda: self._append_chat(f"âŒ Workflow '{workflow.name}' failed: {status}\n\n", "error"))
+            self.root.after(0, lambda: self._append_chat(f"❌ Workflow '{workflow.name}' failed: {status}\n\n", "error"))
 
     def _on_autopilot_next(self):
         """Auto-Pilot: Suggest and execute next step"""
-        self._append_chat("ðŸ”„ Auto-Pilot: Thinking about the next step...\n", "system")
+        self._append_chat("🔄 Auto-Pilot: Thinking about the next step...\n", "system")
         # Ask AI for next step
         self._ai_generate_workflow("Suggest the next logical development step based on my project context. RETURN STEPS ONLY.")
 
     def _on_step_start(self, index, step, wf_name=None):
-        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name): return
+        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name):
+            self.root.after(0, self._log, f"[{wf_name}] ⏳ Step {index + 1}: {step.name}", "step")
+            return
         self.root.after(0, self._ui_step_start, index, step.name)
 
     def _ui_step_start(self, index: int, name: str):
-        self._log(f"â³ Step {index + 1}: {name}", "step")
+        self._log(f"⏳ Step {index + 1}: {name}", "step")
         wf_name = self._active_workflow.name if self._active_workflow else None
         self._overlay = self._overlays.get(wf_name)
         if self._overlay is not None:
@@ -1885,10 +2365,20 @@ class AutoPromptGUI:
     def _on_editor_change(self, event=None):
         editor_key = self._get_selected_editor_key()
         self.bridge.editor = editor_key
+        # Keep the workflow-scoped bridge used by the browser monitor and engine
+        # in sync with the visible editor selection. The legacy bridge alone is
+        # not the instance that Google AI Studio workflows use.
+        if self._active_workflow:
+            wf_name = self._active_workflow.name
+            engine = self.engines.get(wf_name)
+            if not (engine and engine.is_running):
+                active_bridge = self._get_bridge(wf_name)
+                active_bridge.editor = editor_key
+                active_bridge.mode = self._mode_var.get()
         display_name = self.bridge.editor_display_name
         
         # Update Status Bar
-        icon = EditorBridge.EDITORS.get(editor_key, {}).get("icon", "âš¡")
+        icon = EditorBridge.EDITORS.get(editor_key, {}).get("icon", "⚡")
         self._editor_status.config(text=f"{icon} {display_name}")
         self._status_var.set(f"Editor: {display_name} | Mode: {self.bridge.mode}")
         self._log(f"Editor switched to {display_name}", "info")
@@ -1901,12 +2391,15 @@ class AutoPromptGUI:
             if self._mode_var.get() != "auto_interact":
                 self._mode_var.set("auto_interact")
                 self._on_mode_change()
+        self._update_workflow_option_availability()
+        self._update_ui_state()
         self._save_settings()
 
     def _on_refresh_step_toggle(self):
-        enabled = self._refresh_step_var.get()
-        self.bridge.refresh_before_step = enabled
-        self._log(f"Auto-refresh on step: {'enabled' if enabled else 'disabled'}", "info")
+        # Keep legacy settings compatible, but never reload the Studio chat
+        # between prompts. Refreshing loses UI state and does not fix page errors.
+        self.bridge.refresh_before_step = False
+        self._log("AI Studio refresh between workflow steps is disabled.", "info")
         self._save_settings()
 
     def _on_auto_rotate_toggle(self):
@@ -1923,24 +2416,60 @@ class AutoPromptGUI:
 
     def _on_manual_republish(self, wf_name=None):
         """Publish or republish the selected Google AI Studio app."""
+        manual = wf_name is None
+        wf_name = wf_name or (self._active_workflow.name if self._active_workflow else "")
+        if not wf_name or self._studio_target_busy(wf_name):
+            return
         bridge = self._get_bridge(wf_name)
         if bridge.editor != "google_ai_studio":
             self._log("Select a Google AI Studio workflow before publishing.", "warning")
             return
+        if manual:
+            issue = self._studio_unsaved_url_issue(wf_name)
+            if issue:
+                messagebox.showwarning("Studio URL changed", issue)
+                return
+
+        self._studio_publishing.add(wf_name)
+        self._update_studio_target_controls()
+        self._log(f"[{wf_name}] Publishing or republishing the Google AI Studio app...", "info")
+
+        def finish(success):
+            self._studio_publishing.discard(wf_name)
+            self._update_studio_target_controls()
+            if success:
+                self._log(f"[{wf_name}] Publish/republish completed.", "success")
+            else:
+                self._log(f"[{wf_name}] Publish/republish did not confirm deployment.", "warning")
 
         def _task():
-            label = wf_name or (self._active_workflow.name if self._active_workflow else "Google AI Studio")
-            self.root.after(0, self._log, f"[{label}] Publishing or republishing the Google AI Studio app...", "info")
-            success = bridge.republish_and_test_ai_studio()
-            if success:
-                self.root.after(0, self._log, "âœ… Publish/republish completed. AI Studio remains on the publish panel.", "success")
-                if not wf_name or (self._active_workflow and self._active_workflow.name == wf_name):
-                    self.root.after(0, self._status_var.set, "App published")
-            else:
-                self.root.after(0, self._log, "âš ï¸ Publish/republish did not confirm deployment completion.", "warning")
-                if not wf_name or (self._active_workflow and self._active_workflow.name == wf_name):
-                    self.root.after(0, self._status_var.set, "Ready")
+            success = False
+            try:
+                success = bridge.republish_and_test_ai_studio()
+            finally:
+                self.root.after(0, finish, success)
+
         threading.Thread(target=_task, daemon=True).start()
+
+    def _studio_target_busy(self, wf_name: str) -> bool:
+        engine = self.engines.get(wf_name)
+        return (
+            wf_name in self._studio_connecting
+            or wf_name in self._studio_publishing
+            or bool(engine and engine.is_running)
+        )
+
+    def _studio_unsaved_url_issue(self, wf_name: str) -> str:
+        if self._studio_url_var.get().strip() != self._studio_url_for_workflow(wf_name):
+            return "Click Connect / Open Studio to save and open the edited URL first."
+        return ""
+
+    def _update_studio_target_controls(self):
+        wf_name = self._active_workflow.name if self._active_workflow else ""
+        state = "disabled" if not wf_name or self._studio_target_busy(wf_name) else "normal"
+        for widget in (self._studio_url_entry, self._save_studio_url_btn, self._open_url_btn, self._republish_btn):
+            widget.config(state=state)
+        self._run_btn.config(state=state)
 
     def _update_project_ui_labels(self):
         """Update the Project Path / Cloud Target controls based on editor type"""
@@ -1954,31 +2483,33 @@ class AutoPromptGUI:
                 self._project_entry.pack_forget()
             if hasattr(self, "_browse_btn"):
                 self._browse_btn.pack_forget()
+            if hasattr(self, "_github_row"):
+                self._github_row.pack_forget()
             
-            if hasattr(self, "_cloud_target_label"):
-                self._cloud_target_label.pack(side=tk.LEFT, padx=(0, 8))
+            self._studio_url_row.pack(fill=tk.X, padx=10, pady=(4, 1), before=self._editor_options_row)
             if hasattr(self, "_open_url_btn"):
-                self._open_url_btn.config(text="ðŸŒ Open AI Studio", fg=COLORS["cyan"])
+                self._open_url_btn.config(text="🌐 Connect / Open Studio", fg=COLORS["cyan"])
                 self._open_url_btn.pack(side=tk.LEFT, padx=(0, 6))
             if hasattr(self, "_republish_btn"):
                 self._republish_btn.pack(side=tk.LEFT, padx=(0, 6))
             if hasattr(self, "_browser_usage_label"):
                 self._browser_usage_label.pack(side=tk.RIGHT, padx=(6, 8), fill=tk.X, expand=True)
             
-            # Show Refresh on Step, Auto-Rotate, Auto-Republish checkboxes for Google AI Studio
+            # Model fallback and optional auto-publish controls are relevant to Studio.
             if hasattr(self, "_refresh_step_cb"):
-                self._refresh_step_cb.pack(side=tk.RIGHT, padx=(6, 0))
+                self._refresh_step_cb.pack_forget()
             if hasattr(self, "_auto_rotate_cb"):
-                self._auto_rotate_cb.pack(side=tk.RIGHT, padx=(6, 0))
+                self._auto_rotate_cb.pack(side=tk.LEFT, padx=(0, 8))
             if hasattr(self, "_auto_republish_cb"):
-                self._auto_republish_cb.pack(side=tk.RIGHT, padx=(6, 0))
+                self._auto_republish_cb.pack(side=tk.LEFT, padx=(0, 8))
+            if hasattr(self, "_use_ocr_cb"):
+                self._use_ocr_cb.pack_forget()
 
-            # Start dynamic browser process monitoring
+            self._update_studio_target_controls()
             self._start_connection_monitor()
         else:
             self._stop_connection_monitor()
-            if hasattr(self, "_cloud_target_label"):
-                self._cloud_target_label.pack_forget()
+            self._studio_url_row.pack_forget()
             if hasattr(self, "_open_url_btn"):
                 self._open_url_btn.pack_forget()
             if hasattr(self, "_republish_btn"):
@@ -1991,185 +2522,316 @@ class AutoPromptGUI:
                 self._auto_rotate_cb.pack_forget()
             if hasattr(self, "_auto_republish_cb"):
                 self._auto_republish_cb.pack_forget()
+            if hasattr(self, "_use_ocr_cb"):
+                self._use_ocr_cb.pack(side=tk.RIGHT, padx=(4, 0))
             
             # Re-pack local folder controls inside target frame
             if hasattr(self, "_project_label"):
-                self._project_label.config(text="ðŸ“ Project:")
+                self._project_label.config(text="📁 Project:")
                 self._project_label.pack(side=tk.LEFT, padx=(0, 4))
             if hasattr(self, "_project_entry"):
                 self._project_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
             if hasattr(self, "_browse_btn"):
                 self._browse_btn.pack(side=tk.LEFT, padx=(0, 4))
+            if hasattr(self, "_github_row"):
+                self._github_row.pack(fill=tk.X, padx=12, pady=(0, 4), before=self._progress_frame)
+                self._refresh_github_remote_url()
+
+        self._update_git_controls()
+
+    def _update_git_controls(self):
+        if not hasattr(self, "_git_pull_btn"):
+            return
+        wf_name = self._active_workflow.name if self._active_workflow else ""
+        engine = self.engines.get(wf_name)
+        project_path = Path(self._project_var.get().strip()).expanduser()
+        project_exists = project_path.is_dir()
+        unavailable = (
+            not wf_name
+            or self._get_selected_editor_key() == "google_ai_studio"
+            or self._git_operation_active
+            or bool(engine and engine.is_running)
+            or not project_exists
+        )
+        state = "disabled" if unavailable else "normal"
+        self._git_pull_btn.config(state=state)
+        self._git_push_btn.config(state=state)
+        self._github_url_entry.config(state="disabled" if self._git_operation_active else "normal")
 
     def _start_connection_monitor(self):
         """Start polling the bridge's connection state."""
         self._stop_connection_monitor()
+        self._connection_monitor_active = True
         self._check_connection_loop()
 
     def _stop_connection_monitor(self):
         """Stop polling the bridge's connection state."""
+        self._connection_monitor_active = False
+        self._connection_monitor_generation += 1
         if hasattr(self, "_connection_monitor_id") and self._connection_monitor_id:
             self.root.after_cancel(self._connection_monitor_id)
             self._connection_monitor_id = None
 
+    def _schedule_next_connection_check(self):
+        if self._connection_monitor_active and not self._connection_monitor_id:
+            engine = self._get_engine()
+            interval_ms = 12000 if engine and engine.is_running else 3000
+            self._connection_monitor_id = self.root.after(interval_ms, self._check_connection_loop)
+
     def _check_connection_loop(self):
         """Check if target browser is connected, using a background thread to avoid freezing the GUI."""
+        if not self._connection_monitor_active:
+            return
+        self._connection_monitor_id = None
         bridge = self._get_bridge()
+        workflow_name = self._active_workflow.name if self._active_workflow else ""
+        editor_key = self._get_selected_editor_key()
+        if workflow_name in self._studio_connecting:
+            self._schedule_next_connection_check()
+            return
+        target_url = bridge.configured_browser_url
+        generation = self._connection_monitor_generation
+
+        def finish(connected, state):
+            if generation != self._connection_monitor_generation:
+                return
+            self._update_connection_status(connected, state, workflow_name, editor_key)
+            self._schedule_next_connection_check()
+
         def _bg_check():
-            state = None
+            state = {"connected": False}
+            dom_attached = False
             try:
-                connected = bridge.is_connected
-                if bridge.editor == "google_ai_studio" and get_playwright_manager:
-                    state = get_playwright_manager(bridge.browser_session_id).get_chat_status()
-                    state["submitted"] = max(state.get("submitted", 0), bridge._ai_studio_prompt_count)
-                    state["quota_switches"] = max(state.get("quota_switches", 0), bridge._ai_studio_quota_switch_count)
-                    state["model"] = state.get("model") or bridge._ai_studio_current_model
-                    state["usage_text"] = state.get("usage_text") or "live quota amount is not exposed in this browser view"
-            except Exception:
-                connected = False
-            if state is not None:
-                connected = bool(state.get("connected")) or connected
-            # Update UI on the main thread
-            self.root.after(0, lambda: self._update_connection_status(connected, state))
+                if editor_key == "google_ai_studio" and get_playwright_manager:
+                    pw = get_playwright_manager(bridge.browser_session_id)
+                    dom_attached = pw.is_connected()
+                    if not dom_attached:
+                        # Adopt an already-open AI Studio tab from a CDP-enabled
+                        # browser. Passive detection must not open another window.
+                        dom_attached = pw.connect_cdp(create_if_missing=False, url=target_url or None)
+                    if dom_attached:
+                        state = self._studio_chat_status(pw, target_url)
+            except Exception as exc:
+                logger.debug("Studio connection monitor failed: %s", exc)
+            self.root.after(0, finish, dom_attached, state)
         
         thread = threading.Thread(target=_bg_check, daemon=True)
         thread.start()
-        
-        # Schedule next check
-        self._connection_monitor_id = self.root.after(3000, self._check_connection_loop)
 
-    def _update_connection_status(self, is_connected: bool, browser_state=None):
+    @staticmethod
+    def _studio_chat_status(pw, target_url):
+        state = pw.get_chat_status()
+        state["wrong_target"] = bool(
+            target_url and state.get("is_ai_studio") and not state.get("requires_login")
+            and not pw.matches_target(target_url, state.get("url", ""))
+        )
+        return state
+
+    def _update_connection_status(self, is_connected: bool, browser_state=None, workflow_name=None, editor_key=None):
         """Update the connection button text/color on the main thread."""
+        # A slow check for a previously selected workflow must not overwrite the
+        # status for the workflow currently shown in the editor.
+        selected_name = self._active_workflow.name if self._active_workflow else ""
+        if workflow_name is not None and selected_name != workflow_name:
+            return
+        if editor_key is not None and self._get_selected_editor_key() != editor_key:
+            return
         if self._get_selected_editor_key() == "google_ai_studio":
-            if get_playwright_manager:
-                try:
-                    bridge = self._get_bridge()
-                    pw = get_playwright_manager(bridge.browser_session_id)
-                    if pw.is_connected():
-                        state = browser_state or pw.get_chat_status()
-                        if state.get("requires_login"):
-                            self._open_url_btn.config(text="ðŸŸ¡ Google sign-in needed", fg=COLORS["yellow"])
-                        elif state.get("chat_ready"):
-                            self._open_url_btn.config(text="ðŸŸ¢ AI Studio chat detected", fg=COLORS["green"])
-                        else:
-                            self._open_url_btn.config(text="ðŸŸ¡ AI Studio tab Â· waiting for chat", fg=COLORS["yellow"])
-                        model = state.get("model") or "unknown"
-                        usage = state.get("usage_text") or "quota counter not exposed"
-                        if state.get("usage_remaining") is not None:
-                            usage = f"{state['usage_remaining']} requests remain Â· {usage}"
-                        counts = f"steps {state.get('submitted', 0)} Â· switches {state.get('quota_switches', 0)}"
-                        self._browser_usage_var.set(f"Model: {model} | {counts} | {usage}")
-                        return
-                except Exception:
-                    pass
+            state = browser_state or {}
+            if selected_name in self._studio_connecting:
+                return
+            bridge = self._get_bridge()
+            if not is_connected:
+                self._open_url_btn.config(fg=COLORS["cyan"])
+                self._browser_usage_var.set("Studio disconnected · see Execution Log for connection errors")
+                return
 
-            if is_connected:
-                url = getattr(self.bridge, "detected_browser_url", "")
-                if url and "aistudio" in url:
-                    self._open_url_btn.config(text="ðŸ”— AI Studio (OS Window)", fg=COLORS["yellow"])
-                else:
-                    self._open_url_btn.config(text="ðŸ”— Connected", fg=COLORS["green"])
-                bridge = self._get_bridge()
-                state = browser_state or {}
-                model = state.get("model") or bridge._ai_studio_current_model or "not exposed to OS control"
-                submitted = max(state.get("submitted", 0), bridge._ai_studio_prompt_count)
-                switches = max(state.get("quota_switches", 0), bridge._ai_studio_quota_switch_count)
-                usage = state.get("usage_text") or "live quota amount unavailable"
-                self._browser_usage_var.set(f"Model: {model} | steps {submitted} Â· switches {switches} | {usage}")
-            else:
-                self._open_url_btn.config(text="ðŸš€ Launch AI Studio (Automated)", fg=COLORS["cyan"])
-                if hasattr(self, "_browser_usage_var"):
-                    self._browser_usage_var.set("Model: not detected | AI Studio usage: waiting for DOM connection")
+            if not state.get("connected"):
+                self._open_url_btn.config(fg=COLORS["yellow"])
+                self._browser_usage_var.set("Browser attached · checking Studio")
+                return
+
+            if state.get("requires_login"):
+                self._open_url_btn.config(fg=COLORS["yellow"])
+                self._browser_usage_var.set("Sign in to Google AI Studio in the connected browser")
+                return
+            if state.get("wrong_target") or not state.get("is_ai_studio"):
+                self._open_url_btn.config(fg=COLORS["red"])
+                self._browser_usage_var.set("Click Connect / Open Studio to open the saved URL")
+                return
+            if not state.get("chat_ready"):
+                self._open_url_btn.config(fg=COLORS["yellow"])
+                self._browser_usage_var.set("AI Studio connected · waiting for Build chat")
+                return
+
+            self._open_url_btn.config(fg=COLORS["green"])
+            model = state.get("model") or bridge._ai_studio_current_model or "unknown"
+            usage = state.get("usage_text") or "This Studio view does not expose a live quota counter"
+            if state.get("usage_remaining") is not None:
+                usage = f"Visible requests remaining: {state['usage_remaining']} · {usage}"
+            submitted = max(state.get("submitted", 0), bridge._ai_studio_prompt_count)
+            switches = max(state.get("quota_switches", 0), bridge._ai_studio_quota_switch_count)
+            counts = f"steps {submitted} · switches {switches}"
+            self._browser_usage_var.set(f"Model: {model} | {counts} | {usage}")
 
     def _open_project_url(self):
-        """Open or connect to Google AI Studio with Playwright CDP automation"""
-        wf_name = self._active_workflow.name if self._active_workflow else ""
-        target = self._workflow_target_settings.get(wf_name, {})
-        url = target.get("browser_url") or getattr(self._get_bridge(), "detected_browser_url", "") or getattr(self.bridge, "detected_browser_url", "")
-        if not url or not url.startswith("http"):
-            proj_val = self._project_var.get().strip()
-            if proj_val.startswith("http://") or proj_val.startswith("https://"):
-                url = proj_val
-        if not url or not url.startswith("http"):
-            if wf_name == "iPortfolio":
-                url = "https://aistudio.google.com/u/1/apps/c3190ca2-5e09-4827-9b56-bf05b56b8a91?showPreview=true&showAssistant=true"
+        """Save the visible URL and open it in this workflow's browser session."""
+        url = self._save_studio_url(for_connect=True)
+        if url is None:
+            return
+
+        wf_name = self._active_workflow.name
+        session_id = self._get_bridge(wf_name).browser_session_id
+        self._studio_connecting.add(wf_name)
+        self._update_studio_target_controls()
+        self._browser_usage_var.set("Connecting to Studio…")
+        self._log(f"[{wf_name}] Opening Studio at {url}", "info")
+        self._start_connection_monitor()
+
+        def finish(state, error):
+            self._studio_connecting.discard(wf_name)
+            self._update_studio_target_controls()
+            if error:
+                self._log_studio_connection_failure(wf_name, error)
+                self._update_connection_status(False, None, wf_name, "google_ai_studio")
+                return
+            if state.get("sign_in_opened"):
+                self._stop_connection_monitor()
+                self._update_connection_status(False, None, wf_name, "google_ai_studio")
+                self._browser_usage_var.set("Sign in once in the persistent Chrome profile, then click Connect / Open Studio")
+                self._log(
+                    f"[{wf_name}] Google sign-in opened in the persistent Auto-Prompt Chrome profile. Sign in once, "
+                    "then click Connect / Open Studio again; future runs will reuse this saved session.",
+                    "info",
+                )
+                return
+            self._update_connection_status(True, state, wf_name, "google_ai_studio")
+            if state.get("requires_login"):
+                self._log(f"[{wf_name}] Browser connected. Sign in to Google AI Studio in that window.", "info")
+            elif state.get("wrong_target"):
+                self._log(f"[{wf_name}] Studio opened a different URL. Check the saved URL and Google account.", "warning")
+            elif state.get("chat_ready") and not state.get("wrong_target"):
+                self._log(f"[{wf_name}] Connected to the Studio chat at {state.get('url') or url}", "success")
             else:
-                url = "https://aistudio.google.com/"
+                self._log(f"[{wf_name}] Browser connected. Open the Build chat in the Studio tab.", "info")
 
-        if get_playwright_manager:
-            pw = get_playwright_manager(self._get_bridge().browser_session_id)
-            pw._browser_launch_attempted = False  # User clicked button: always force fresh CDP setup
-            self._log(f"Launching/Connecting to automated Google AI Studio browser ({url})...", "info")
-            def _bg_launch():
-                connected = pw.launch_ai_studio_browser(url)
-                if connected:
-                    self._log("ðŸŸ¢ Playwright DOM automation connected successfully! (Direct DOM control active)", "success")
-                    self.root.after(0, lambda: self._update_connection_status(True))
-                else:
-                    self._log("âš ï¸ Could not attach Playwright CDP, opening default browser...", "warning")
-                    import webbrowser
-                    webbrowser.open(url)
-            threading.Thread(target=_bg_launch, daemon=True).start()
-        else:
-            self._log(f"Opening Google AI Studio: {url}", "success")
-            import webbrowser
-            webbrowser.open(url)
-
-
-    def _on_mode_change(self, event=None):
-        mode = self._mode_var.get()
-        self.bridge.mode = mode
-        self._log(f"Send mode: {mode}", "info")
-
-        if mode == "auto_interact":
-            cur_delay = self._global_delay_var.get().strip()
+        def _bg_launch():
+            state = {}
+            error = ""
             try:
-                if float(cur_delay) > 10.0:
-                    self._global_delay_var.set("0")
-                    self._log("âš¡ Switched to Auto-Interact: Step Delay Override reset to 0s (AI completion is dynamically detected via OCR/UIA, no blind delay needed).", "info")
-                    self._save_settings()
-            except ValueError:
-                pass
-        
-        # If project path is a URL and we are in auto_interact mode with AI Studio, we can detect it
-        project_path = self._project_var.get().strip()
-        editor_display = self._editor_display_var.get()
-        editor = self._editor_key_by_display.get(editor_display)
-        
-        if (editor == "google_ai_studio" and 
-            (project_path.startswith("http://") or project_path.startswith("https://"))):
-            self._log(f"Detected Project URL for AI Studio: {project_path}", "success")
+                pw = get_playwright_manager(session_id)
+                if pw.launch_ai_studio_browser(url):
+                    state = self._studio_chat_status(pw, url)
+                    if state.get("requires_login"):
+                        pw.open_studio_sign_in_browser(url)
+                        state["sign_in_opened"] = True
+                else:
+                    error = pw.get_connection_error() or "The browser did not open the saved Studio URL."
+            except Exception as exc:
+                logger.exception("Studio connection failed for %s", wf_name)
+                error = f"{type(exc).__name__}: {exc}"
+            self.root.after(0, finish, state, error)
+
+        threading.Thread(target=_bg_launch, daemon=True).start()
+
+    def _log_studio_connection_failure(self, wf_name: str, detail: str):
+        self._log(f"[{wf_name}] AI Studio connection failed. {detail}", "error")
+        if (
+            self._active_workflow and self._active_workflow.name == wf_name
+            and self._get_selected_editor_key() == "google_ai_studio"
+        ):
+            self._status_var.set("AI Studio connection failed")
+
 
     def _on_step_complete(self, index, step, result, wf_name=None):
-        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name): return
-        self.root.after(0, self._ui_step_complete, index, step.name, result)
+        elapsed = self._step_elapsed_seconds(step)
+        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name):
+            self.root.after(
+                0, self._log,
+                f"[{wf_name}] ✅ Step {index + 1} complete: {step.name} in {self._format_elapsed(elapsed)}",
+                "success",
+            )
+            return
+        self.root.after(0, self._ui_step_complete, index, step.name, result, elapsed)
 
-    def _ui_step_complete(self, index: int, name: str, result: str):
-        self._log(f"âœ… Step {index + 1} complete: {name}", "success")
+    def _on_engine_auto_pause(self, completed_steps, wf_name=None):
+        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name):
+            self.root.after(
+                0, self._log,
+                f"[{wf_name}] Paused after {completed_steps} successfully completed steps.",
+                "warning",
+            )
+            return
+        self.root.after(0, self._ui_engine_auto_pause, completed_steps, wf_name)
+
+    def _ui_engine_auto_pause(self, completed_steps, wf_name=None):
+        self._log(
+            f"⏸ Paused after {completed_steps} successfully completed steps. "
+            "Resume to continue; no next prompt has been sent.",
+            "warning",
+        )
+        if wf_name and self._active_workflow and self._active_workflow.name == wf_name:
+            self._pause_btn.config(text="▶ Resume")
+            self._status_var.set(f"Paused: {wf_name}")
+            self._update_ui_state()
+
+    @staticmethod
+    def _step_elapsed_seconds(step) -> float:
+        started = getattr(step, "started_at", None)
+        if started is None:
+            return 0.0
+        completed = getattr(step, "completed_at", None)
+        if completed is None or completed < started:
+            completed = datetime.now()
+        try:
+            return max(0.0, (completed - started).total_seconds())
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        seconds = max(0.0, float(seconds or 0.0))
+        whole = int(seconds)
+        hours, remainder = divmod(whole, 3600)
+        minutes, secs = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h {minutes}m {secs}s"
+        if minutes:
+            return f"{minutes}m {secs}s"
+        if whole < 10:
+            return f"{seconds:.1f}s"
+        return f"{secs}s"
+
+    def _ui_step_complete(self, index: int, name: str, result: str, elapsed: float = 0.0):
+        self._log(f"✅ Step {index + 1} complete: {name} · {self._format_elapsed(elapsed)}", "success")
         if result:
             # Show first 200 chars of result
             preview = result[:200].replace("\n", " ")
-            self._log(f"   â†’ {preview}", "dim")
+            self._log(f"   → {preview}", "dim")
         self._render_steps()
 
     def _on_step_error(self, index, step, error, wf_name=None):
+        elapsed = self._step_elapsed_seconds(step)
         if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name):
-            self.root.after(0, self._log, f"âŒ [{wf_name}] Step {index + 1} failed: {step.name} â€” {error}", "error")
+            self.root.after(0, self._log, f"❌ [{wf_name}] Step {index + 1} failed in {self._format_elapsed(elapsed)}: {step.name} — {error}", "error")
             return
-        self.root.after(0, self._ui_step_error, index, step.name, error)
+        self.root.after(0, self._ui_step_error, index, step.name, error, elapsed)
 
-    def _ui_step_error(self, index: int, name: str, error: str):
-        self._log(f"âŒ Step {index + 1} failed: {name} â€” {error}", "error")
+    def _ui_step_error(self, index: int, name: str, error: str, elapsed: float = 0.0):
+        self._log(f"❌ Step {index + 1} failed in {self._format_elapsed(elapsed)}: {name} — {error}", "error")
         self._render_steps()
 
     def _on_step_retry(self, index, step, attempt, max_retries, error, wf_name=None):
-        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name): return
-        self.root.after(0, self._ui_step_retry, index, step.name, attempt, max_retries, error)
+        elapsed = self._step_elapsed_seconds(step)
+        if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name):
+            self.root.after(0, self._log, f"[{wf_name}] Step {index + 1} failed in {self._format_elapsed(elapsed)}; retry {attempt}/{max_retries}.", "warning")
+            return
+        self.root.after(0, self._ui_step_retry, index, step.name, attempt, max_retries, error, elapsed)
 
-    def _ui_step_retry(self, index: int, name: str, attempt: int, max_retries: int, error: str):
+    def _ui_step_retry(self, index: int, name: str, attempt: int, max_retries: int, error: str, elapsed: float = 0.0):
         preview = error[:80].replace("\n", " ") if error else "Execution error"
-        self._log(f"âš ï¸ Step {index + 1} ({name}) failed: {preview}", "warning")
-        self._log(f"   ðŸ”„ Auto-Rerunning Step {index + 1} (Attempt {attempt}/{max_retries}) before proceeding...", "warning")
+        self._log(f"⚠️ Step {index + 1} ({name}) failed in {self._format_elapsed(elapsed)}: {preview}", "warning")
+        self._log(f"   🔄 Auto-Rerunning Step {index + 1} (Attempt {attempt}/{max_retries}) before proceeding...", "warning")
         self._status_var.set(f"Rerunning Step {index + 1} ({attempt}/{max_retries})...")
         if self._overlay is not None:
             self._overlay.update_status(f"Step {index + 1} Retry {attempt}/{max_retries}: {name}")
@@ -2182,30 +2844,51 @@ class AutoPromptGUI:
         if bridge.editor == "google_ai_studio":
             err_lower = error.lower()
             if any(k in err_lower for k in ["quota", "exhausted", "rate limit", "overloaded", "resource has been exhausted", "try again later"]):
-                self._log("ðŸ”€ Quota exhaustion detected during recovery! Switching to another available model...", "warning")
+                self._log("🔀 Quota exhaustion detected during recovery! Switching to another available model...", "warning")
                 try:
                     bridge.rotate_google_ai_studio_model()
                 except Exception as e:
                     self._log(f"Recovery model switch failed: {e}", "error")
             elif any(k in err_lower for k in ["unexpected error", "reload", "finish what you", "disconnected", "timed out"]):
-                self._log("âš ï¸ AI Studio did not finish cleanly. Keeping the current page in place for the retry.", "warning")
+                self._log("⚠️ AI Studio did not finish cleanly. Keeping the current page in place for the retry.", "warning")
 
     def _update_ui_state(self):
         """Show controls for the selected workflow while leaving other runs independent."""
         wf_name = self._active_workflow.name if self._active_workflow else None
         engine = self._get_engine(wf_name)
         running = engine.is_running
-        self._run_btn.config(state="disabled" if running else "normal")
-        self._pause_btn.config(state="normal" if running else "disabled", text="â–¶ Resume" if engine.is_paused else "â¸ Pause")
+        resume_step = engine.resume_step_index
+        self._pause_btn.config(state="normal" if running else "disabled", text="▶ Resume" if engine.is_paused else "⏸ Pause")
         self._stop_btn.config(state="normal" if running else "disabled")
+        self._stop_btn.config(text="⏹ Stop")
+        self._update_studio_target_controls()
+        self._update_git_controls()
+        editor_key = self._get_selected_editor_key()
+        local_editor = editor_key != "google_ai_studio"
+        selected_path = Path(self._project_var.get().strip()).expanduser()
+        missing_project = local_editor and not selected_path.is_dir()
+        studio_busy = editor_key == "google_ai_studio" and bool(wf_name) and self._studio_target_busy(wf_name)
+        self._run_btn.config(
+            text="▶  Resume" if resume_step is not None else "▶  Run",
+            state="disabled" if not wf_name or self._git_operation_active or missing_project or studio_busy else "normal",
+        )
         if running:
             self._status_var.set(f"{'Paused' if engine.is_paused else 'Running'}: {wf_name}")
             if self._active_workflow and self._active_workflow.steps:
                 current = max(0, engine.current_step_index)
                 self._progress_var.set((current / len(self._active_workflow.steps)) * 100)
         else:
-            self._progress_var.set(0)
-            self._status_var.set("Ready")
+            if missing_project:
+                self._status_var.set("Choose a valid local project folder")
+            elif resume_step is not None:
+                total = len(self._active_workflow.steps) if self._active_workflow else 0
+                self._progress_var.set((resume_step / total) * 100 if total else 0)
+                self._status_var.set(
+                    f"Failed at Step {resume_step + 1} · Resume retries from this step"
+                )
+            else:
+                self._progress_var.set(0)
+                self._status_var.set("Ready")
             self._ai_status_var.set("")
         
     def _on_workflow_bridge_status(self, wf_name: str, status: str, detail: str):
@@ -2215,8 +2898,25 @@ class AutoPromptGUI:
         is_active = self._active_workflow and self._active_workflow.name == wf_name
         if is_active:
             self._ui_bridge_status(status, detail)
+            overlay = self._overlays.get(wf_name)
+            if overlay is not None:
+                try:
+                    overlay.update_status(detail[:90])
+                except Exception:
+                    # A workflow can finish and destroy its overlay while a
+                    # background Playwright status callback is already queued.
+                    pass
         if status in ("error", "warning"):
             self._log(f"[{wf_name}] {detail}", status)
+        elif status == "waiting" and detail.startswith((
+            "Google AI Studio is still processing",
+            "Publish step ",
+            "Google AI Studio is deploying",
+            "Google AI Studio publish flow is on",
+            "Checking that Visit",
+            "Google AI Studio publish flow started",
+        )):
+            self._log(f"[{wf_name}] {detail}", "info")
 
     def _on_progress(self, current, total, percent, wf_name=None):
         if wf_name and (not self._active_workflow or self._active_workflow.name != wf_name): return
@@ -2244,14 +2944,14 @@ class AutoPromptGUI:
         self.root.after(0, self._ui_loop_wait, countdown)
 
     def _ui_loop_wait(self, countdown: float):
-        detail = f"ðŸ”„ Next run in: {int(countdown)}s"
+        detail = f"🔄 Next run in: {int(countdown)}s"
         self._ai_status_label.config(fg=COLORS["yellow"])
         self._ai_status_var.set(detail)
         self._status_var.set(detail)
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # LOG
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _log(self, message: str, tag: str = ""):
         timestamp = datetime.now().strftime("%H:%M:%S")
         self._log_text.insert("end", f"[{timestamp}] ", "timestamp")
@@ -2261,9 +2961,9 @@ class AutoPromptGUI:
     def _clear_log(self):
         self._log_text.delete("1.0", "end")
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # SETTINGS
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _show_settings(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("Settings")
@@ -2272,12 +2972,12 @@ class AutoPromptGUI:
         dialog.transient(self.root)
         dialog.grab_set()
 
-        tk.Label(dialog, text="âš™ Settings", font=("Segoe UI", 14, "bold"),
+        tk.Label(dialog, text="⚙ Settings", font=("Segoe UI", 14, "bold"),
                  bg=COLORS["bg_card"], fg=COLORS["text"]).pack(padx=20, pady=(16, 12), anchor="w")
 
-        # â”€â”€ AI Chatbot Settings â”€â”€
+        # ── AI Chatbot Settings ──
         api_frame = tk.LabelFrame(
-            dialog, text="ðŸ¤– AI Assistant Settings",
+            dialog, text="🤖 AI Assistant Settings",
             bg=COLORS["bg_card"], fg=COLORS["text_dim"],
             font=("Segoe UI", 9, "bold"), bd=1,
             relief="groove", padx=12, pady=8,
@@ -2305,27 +3005,32 @@ class AutoPromptGUI:
         )
         model_combo.pack(fill=tk.X, pady=(2, 8))
 
-        def update_models(*args):
-            provider = self._chat_provider_var.get()
-            models = self.chatbot.MODELS.get(provider, [])
-            model_combo["values"] = models
-            if self._chat_model_var.get() not in models:
-                self._chat_model_var.set(models[0] if models else "")
-        
-        self._chat_provider_var.trace_add("write", update_models)
-        update_models() # Initial population
+        api_key_var = tk.StringVar(value=self.chatbot.get_api_key())
+        api_key_label = tk.Label(api_frame, text="Provider API Key:", font=("Segoe UI", 9),
+                                 bg=COLORS["bg_card"], fg=COLORS["text"])
+        api_key_label.pack(anchor="w")
 
-        tk.Label(api_frame, text="API Key (Required for Groq):", font=("Segoe UI", 9),
-                 bg=COLORS["bg_card"], fg=COLORS["text"]).pack(anchor="w")
-
-        api_key_var = tk.StringVar(value=self.chatbot._api_key or "")
         api_entry = tk.Entry(
-            api_frame, textvariable=api_key_var, show="â€¢",
+            api_frame, textvariable=api_key_var, show="•",
             font=("Cascadia Code", 10), bg=COLORS["bg_input"],
             fg=COLORS["text"], insertbackground=COLORS["text"],
             relief="flat", bd=0,
         )
         api_entry.pack(fill=tk.X, pady=(4, 4), ipady=3)
+
+        def update_models(*args):
+            provider = self.chatbot._normalize_provider(self._chat_provider_var.get())
+            self.chatbot.set_provider(provider)
+            models = self.chatbot.MODELS.get(provider, [])
+            model_combo["values"] = models
+            if self._chat_model_var.get() not in models:
+                self._chat_model_var.set(self.chatbot.model)
+            provider_name = "Groq" if self.chatbot._is_groq(provider) else "Pollinations"
+            api_key_label.config(text=f"{provider_name} API Key (saved encrypted on this PC after verification):")
+            api_key_var.set(self.chatbot.get_api_key(provider))
+
+        self._chat_provider_var.trace_add("write", update_models)
+        update_models()  # Initial population
 
         api_btn_frame = tk.Frame(api_frame, bg=COLORS["bg_card"])
         api_btn_frame.pack(fill=tk.X, pady=(4, 0))
@@ -2337,25 +3042,65 @@ class AutoPromptGUI:
         api_status_label.pack(side=tk.LEFT)
 
         def save_api_key():
+            provider = self.chatbot._normalize_provider(self._chat_provider_var.get())
             key = api_key_var.get().strip()
-            self.chatbot.set_api_key(key)
+            provider_name = "Groq" if self.chatbot._is_groq(provider) else "Pollinations"
+            if not key:
+                messagebox.showwarning(provider_name, f"Please enter a {provider_name} API key.")
+                return
+
+            self.chatbot.set_provider(provider)
+            self.chatbot.set_api_key(key, provider)
             self.chatbot.set_model(self._chat_model_var.get())
-            # Connectivity check for Groq
-            if "Groq" in self._chat_provider_var.get():
-                if not key:
-                    messagebox.showwarning("Groq", "Please enter an API key for Groq.")
+            api_status_label.config(text=f"Checking {provider_name}…")
+            self._append_chat(
+                f"🔍 Checking {provider_name} credentials and loading current models (no test completion is sent).\n",
+                "system",
+            )
+
+            def check_provider():
+                try:
+                    result = self.chatbot.verify_connection(provider, key)
+                    persisted = self.chatbot.persist_api_key(provider)
+                    models = list(self.chatbot.MODELS.get(provider, []))
+                    if not persisted:
+                        result += " Key works for this session but secure credential storage was unavailable."
+                    self.root.after(
+                        0,
+                        lambda: finish_provider_check(
+                            True, provider, provider_name, result, models
+                        ),
+                    )
+                except Exception as exc:
+                    self.root.after(
+                        0,
+                        lambda error=str(exc): finish_provider_check(
+                            False, provider, provider_name, error, []
+                        ),
+                    )
+
+            def finish_provider_check(success, checked_provider, name, message, models):
+                if not dialog.winfo_exists():
                     return
-                # Simple connectivity check
-                self._append_chat("ðŸ” Testing Groq connection...\n", "system")
-                def check_done(reply):
-                    self.root.after(0, lambda: self._append_chat("âœ… Groq connected successfully!\n", "system"))
-                self.chatbot.send_message("Testing connection. Reply with 'OK'.", callback=check_done)
-            
-            status = self.chatbot.status_text
-            api_status_label.config(text=status)
-            if hasattr(self, "_chat_status_var"): self._chat_status_var.set(status)
-            if hasattr(self, "_chatbot_status_label"): self._chatbot_status_label.config(text=status)
-            self._save_settings()
+                if success:
+                    model_combo["values"] = models
+                    if self._chat_model_var.get() not in models and models:
+                        self._chat_model_var.set(models[0])
+                    self.chatbot.set_model(self._chat_model_var.get())
+                    api_status_label.config(text=f"{name} connected")
+                    self._append_chat(f"✅ {message}\n")
+                    self._save_settings()
+                else:
+                    api_status_label.config(text=f"{name} connection failed")
+                    self._append_chat(f"❌ {message}\n", "error")
+                    messagebox.showerror(f"{name} connection failed", message, parent=dialog)
+                status = self.chatbot.status_text
+                if hasattr(self, "_chat_status_var"):
+                    self._chat_status_var.set(status)
+                if hasattr(self, "_chatbot_status_label"):
+                    self._chatbot_status_label.config(text=status)
+
+            threading.Thread(target=check_provider, daemon=True).start()
 
         tk.Button(
             api_btn_frame, text="Save & Connect", font=("Segoe UI", 8, "bold"),
@@ -2457,26 +3202,213 @@ class AutoPromptGUI:
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to export: {e}")
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # MISC
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _browse_project(self):
-        path = filedialog.askdirectory(initialdir=self._project_var.get())
+        initial_dir = Path(self._project_var.get().strip()).expanduser()
+        if not initial_dir.is_dir():
+            initial_dir = Path(self._default_project_path).expanduser()
+        if not initial_dir.is_dir():
+            initial_dir = Path.cwd()
+        path = filedialog.askdirectory(initialdir=str(initial_dir))
         if path:
-            self._project_var.set(path)
-            self.bridge.project_path = Path(path)
+            resolved = str(Path(path).expanduser().resolve())
+            self._project_var.set(resolved)
+            if self._active_workflow:
+                wf_name = self._active_workflow.name
+                self._workflow_target_settings.setdefault(wf_name, {})["project_path"] = resolved
+                self._active_workflow.variables["project_path"] = resolved
+                bridge = self._get_bridge(wf_name)
+                if not self._get_engine(wf_name).is_running:
+                    bridge.project_path = Path(resolved)
+            else:
+                self._default_project_path = resolved
+            self.bridge.project_path = Path(resolved)
+            self._refresh_github_remote_url()
             self._save_settings()
+
+    def _on_project_path_change(self, *_args):
+        """Keep the selected workflow, its bridge, and Git remote lookup on one folder."""
+        project_path = self._project_var.get().strip()
+        workflow = self._active_workflow
+        if workflow:
+            wf_name = workflow.name
+            target = self._workflow_target_settings.setdefault(wf_name, {})
+            target["project_path"] = project_path
+            engine = self.engines.get(wf_name)
+            is_running = bool(engine and engine.is_running)
+            if not is_running and self._get_selected_editor_key() != "google_ai_studio":
+                # Update the active bridge as the entry changes. Saving only the
+                # JSON mapping left prompt injection/context scans on its old path.
+                try:
+                    resolved_path = Path(project_path).expanduser().resolve() if project_path else Path.cwd()
+                    workflow.variables["project_path"] = project_path
+                    self._get_bridge(wf_name).project_path = resolved_path
+                    self.bridge.project_path = resolved_path
+                except (OSError, RuntimeError):
+                    # Keep the invalid text visible; Run and Git stay guarded by
+                    # the directory checks until the user chooses a valid folder.
+                    pass
+
+        self._save_settings()
+        if hasattr(self, "_github_url_var"):
+            self._github_lookup_generation += 1
+            self._github_url_var.set("")
+            self._update_ui_state()
+            self._refresh_github_remote_url()
+
+    def _refresh_github_remote_url(self):
+        """Load origin for the selected folder without blocking the Tk event loop."""
+        if not hasattr(self, "_github_url_var") or self._get_selected_editor_key() == "google_ai_studio":
+            return
+        project_path = self._project_var.get().strip()
+        if not project_path or not Path(project_path).expanduser().is_dir():
+            self._github_url_var.set("")
+            self._update_git_controls()
+            return
+        self._github_lookup_generation += 1
+        generation = self._github_lookup_generation
+
+        def _lookup():
+            remote_url = ""
+            try:
+                remote_url = inspect_git_project(project_path).get("remote_url", "")
+            except GitSyncError:
+                pass
+            display_url = safe_remote_display(remote_url)
+            try:
+                self.root.after(0, self._apply_github_remote_url, generation, project_path, display_url)
+            except Exception:
+                pass
+
+        threading.Thread(target=_lookup, daemon=True, name="git-remote-inspect").start()
+
+    def _apply_github_remote_url(self, generation: int, project_path: str, remote_url: str):
+        if generation != self._github_lookup_generation:
+            return
+        if os.path.normcase(os.path.abspath(self._project_var.get().strip())) != os.path.normcase(os.path.abspath(project_path)):
+            return
+        try:
+            if self.root.focus_get() == self._github_url_entry:
+                return
+        except Exception:
+            pass
+        self._github_url_var.set(remote_url)
+        self._update_git_controls()
+
+    def _start_git_sync(self, action: str):
+        """Run a repository pull/push in the background and report all output in the log."""
+        if self._git_operation_active:
+            self._log("A Git operation is already running.", "warning")
+            return
+        if self._get_selected_editor_key() == "google_ai_studio":
+            self._log("Git Pull/Push requires a local project editor and folder.", "warning")
+            return
+        if not self._active_workflow:
+            self._log("Select a workflow and its local project folder before using GitHub.", "warning")
+            return
+
+        wf_name = self._active_workflow.name
+        if self._get_engine(wf_name).is_running:
+            self._log(f"[{wf_name}] Stop or finish the workflow before running Git Pull/Push.", "warning")
+            return
+        try:
+            project_path = Path(self._project_var.get().strip()).expanduser().resolve()
+            if not project_path.is_dir():
+                raise GitSyncError(f"Project folder does not exist: {project_path}")
+        except (OSError, GitSyncError) as exc:
+            self._log(f"[{wf_name}] Git {action} was not started: {exc}", "error")
+            return
+
+        url = self._github_url_var.get().strip()
+        self._git_operation_active = True
+        self._git_pull_btn.config(state="disabled")
+        self._git_push_btn.config(state="disabled")
+        self._log(f"[{wf_name}] Git {action} started for project {project_path}", "info")
+        if url:
+            self._log(f"[{wf_name}] GitHub remote: {safe_remote_display(url) or '(invalid URL)'}", "dim")
+        else:
+            self._log(f"[{wf_name}] No URL entered; using this project's configured origin.", "dim")
+
+        def _worker():
+            result = None
+            error = ""
+            try:
+                result = sync_git_project(project_path, url, action)
+            except Exception as exc:
+                error = str(exc)
+            try:
+                self.root.after(0, self._finish_git_sync, wf_name, project_path, action, result, error)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name=f"git-{action}-{wf_name}").start()
+
+    def _finish_git_sync(self, wf_name, project_path, action, result, error):
+        self._git_operation_active = False
+        self._update_project_ui_labels()
+        if error:
+            self._log(f"[{wf_name}] Git {action} failed: {error}", "error")
+            return
+        if not result:
+            self._log(f"[{wf_name}] Git {action} ended without a result.", "warning")
+            return
+
+        self._log(
+            f"[{wf_name}] Git repo root: {result['repo_root']} | branch: {result['branch']}",
+            "dim",
+        )
+        self._log(f"[{wf_name}] Git {action} completed.", "success")
+        if result.get("output"):
+            for line in result["output"].splitlines()[-20:]:
+                self._log(f"   {line}", "dim")
+        if action == "push" and result.get("dirty"):
+            self._log("Uncommitted files remain locally; Git push sends commits only.", "warning")
+
+        if (
+            self._active_workflow and self._active_workflow.name == wf_name
+            and Path(self._project_var.get()).expanduser().resolve() == Path(project_path)
+        ):
+            self._github_url_var.set(safe_remote_display(result.get("remote_url", "")))
 
     def _get_selected_editor_key(self) -> str:
         display = self._editor_display_var.get()
         if display in self._editor_key_by_display:
             return self._editor_key_by_display[display]
-        if display in EditorBridge.EDITORS:
-            return display
-        for k, v in EditorBridge.EDITORS.items():
-            if v.get("display", "").lower() in display.lower() or k.lower() in display.lower():
-                return k
+        return self._normalize_editor_key(display)
+
+    @staticmethod
+    def _normalize_editor_key(value: str) -> str:
+        """Map legacy editor names and current display labels to stable keys."""
+        raw = str(value or "").strip().casefold()
+        if raw in EditorBridge.EDITORS:
+            return raw
+        for key, config in EditorBridge.EDITORS.items():
+            if raw == str(config.get("display", "")).casefold():
+                return key
+        candidates = sorted(
+            EditorBridge.EDITORS.items(),
+            key=lambda item: max(len(item[0]), len(str(item[1].get("display", "")))),
+            reverse=True,
+        )
+        for key, config in candidates:
+            aliases = (key.casefold(), str(config.get("display", "")).casefold())
+            if any(alias and alias in raw for alias in aliases):
+                return key
         return "antigravity"
+
+    @staticmethod
+    def _normalize_mode(value: str) -> str:
+        """Map legacy mode names onto modes the bridge actually supports."""
+        raw = str(value or "").strip().casefold()
+        if raw == "ai_chat":
+            # The old GUI exposed this value, but the bridge never implemented
+            # it. Internal AI chat is clipboard + auto_interact.
+            return "auto_interact"
+        if raw in {"clipboard", "file_drop", "terminal", "auto_interact"}:
+            return raw
+        return "clipboard"
 
     def _on_provider_change(self):
         self.chatbot.set_provider(self._chat_provider_var.get())
@@ -2497,18 +3429,88 @@ class AutoPromptGUI:
         self._save_settings()
 
     def _on_mode_change(self, event=None):
-        self.bridge.mode = self._mode_var.get()
-        self._log(f"Send mode: {self._mode_var.get()}", "info")
+        mode = self._normalize_mode(self._mode_var.get())
+        if mode != self._mode_var.get():
+            self._mode_var.set(mode)
+        self.bridge.mode = mode
+        if self._active_workflow:
+            wf_name = self._active_workflow.name
+            engine = self.engines.get(wf_name)
+            if not (engine and engine.is_running):
+                self._get_bridge(wf_name).mode = mode
+        self._log(f"Send mode: {mode}", "info")
+        self._update_workflow_option_availability()
         self._save_settings()
 
+    def _on_loop_toggle(self, event=None):
+        """Apply the repeat toggle to the active run as well as future runs."""
+        enabled = bool(self._loop_var.get())
+        wf_name = self._active_workflow.name if self._active_workflow else None
+        engine = self.engines.get(wf_name) if wf_name else None
+        if engine and engine.is_running:
+            engine.loop_mode = enabled
+            if enabled:
+                detail = "Repeat enabled: this run will finish, then the full workflow repeats after the interval."
+            else:
+                detail = "Repeat disabled: the current full workflow pass will finish, then stop."
+        else:
+            detail = (
+                "Repeat enabled for the next run: after every successful full pass, "
+                "the workflow waits for the interval and starts again at Step 1."
+                if enabled else "Repeat disabled for the next run."
+            )
+        self._log(detail, "info")
+        self._save_settings()
+
+    def _ocr_click_supported(self):
+        editor_key = self._get_selected_editor_key()
+        return (
+            self._normalize_mode(self._mode_var.get()) == "auto_interact"
+            and editor_key not in ("antigravity", "google_ai_studio", "clipboard")
+        )
+
+    def _update_workflow_option_availability(self):
+        """Keep OCR controls honest about the selected editor and send mode."""
+        checkbox = getattr(self, "_use_ocr_cb", None)
+        if checkbox is None:
+            return
+        supported = self._ocr_click_supported()
+        editor_key = self._get_selected_editor_key()
+        if editor_key == "antigravity":
+            label = "Auto OCR Click (not used by Antigravity)"
+        elif editor_key == "google_ai_studio":
+            label = "Auto OCR Click (AI Studio uses DOM)"
+        elif self._normalize_mode(self._mode_var.get()) != "auto_interact":
+            label = "Auto OCR Click (auto-interact only)"
+        elif editor_key == "clipboard":
+            label = "Auto OCR Click (internal chat)"
+        else:
+            label = "Auto OCR Click"
+        # A disabled-but-checked box still looks enabled to users. OCR clicking
+        # is not part of Antigravity/Studio automation, so clear and persist the
+        # stale preference whenever the selected mode cannot use it.
+        if not supported and self._use_ocr_var.get():
+            self._use_ocr_var.set(False)
+        checkbox.configure(
+            text=label,
+            state=tk.NORMAL if supported else tk.DISABLED,
+        )
+
     def _on_context_agent_toggle(self, event=None):
-        self.bridge.use_autopilot_context = self._context_agent_var.get()
-        state = "enabled ðŸš€" if self.bridge.use_autopilot_context else "disabled ðŸ›‘"
-        self._log(f"Context Agent {state}", "info")
+        # Kept as a compatibility hook for older settings/UI callbacks.
+        # Workflow steps must stay verbatim; no context is prepended.
+        self._context_agent_var.set(False)
+        self.bridge.use_autopilot_context = False
+        self._log("Context Agent is not applied to workflow steps; prompts are sent exactly as authored.", "info")
         self._save_settings()
 
     def _on_ocr_toggle(self, event=None):
-        self.bridge.use_ocr_click = self._use_ocr_var.get()
+        enabled = bool(self._use_ocr_var.get()) and self._ocr_click_supported()
+        self.bridge.use_ocr_click = enabled
+        if self._active_workflow:
+            active_bridge = self._get_bridge(self._active_workflow.name)
+            if not self.engines.get(self._active_workflow.name, None) or not self.engines[self._active_workflow.name].is_running:
+                active_bridge.use_ocr_click = enabled
         self._save_settings()
 
     def _load_project_path(self):
@@ -2526,8 +3528,12 @@ class AutoPromptGUI:
                                     self._project_var.set(path)
                             elif line.startswith("POLLINATIONS_API_KEY="):
                                 key = line.split("=", 1)[1].strip()
-                                if key and not key.startswith("your_") and not self.chatbot._api_key:
-                                    self.chatbot.set_api_key(key)
+                                if key and not key.startswith("your_") and not self.chatbot.get_api_key(
+                                    self.chatbot.PROVIDER_POLLINATIONS
+                                ):
+                                    self.chatbot.set_api_key(
+                                        key, self.chatbot.PROVIDER_POLLINATIONS
+                                    )
                                     self._chat_status_var.set(self.chatbot.status_text)
                                     self._chatbot_status_label.config(text=self.chatbot.status_text)
                 except Exception:
@@ -2536,38 +3542,50 @@ class AutoPromptGUI:
     def _get_settings_path(self) -> Path:
         return Path(os.path.dirname(os.path.abspath(__file__))) / "gui_settings.json"
 
-    def _save_settings(self):
+    def _save_settings(self) -> bool:
         """Save GUI presets to JSON file"""
         try:
             if self._active_workflow:
                 self._capture_workflow_target(self._active_workflow.name)
             settings = {
                 "project_path": self._project_var.get(),
+                "default_project_path": self._default_project_path,
                 "editor": self._get_selected_editor_key(),
+                "default_editor": self._default_editor_key,
                 "mode": self._mode_var.get(),
+                "default_mode": self._default_mode,
                 "global_delay": self._global_delay_var.get(),
                 "loop": self._loop_var.get(),
                 "loop_interval": self._loop_interval_var.get(),
                 "stop_every_x": self._stop_every_x_var.get(),
                 "auto_focus": self.bridge._auto_focus,
-                "api_key": self.chatbot._api_key or "",
                 "provider": self._chat_provider_var.get(),
                 "model": self._chat_model_var.get(),
                 "enable_overlay": self._enable_overlay_var.get(),
                 "use_ocr_click": self._use_ocr_var.get(),
                 "context_agent": self._context_agent_var.get(),
-                "settings_version": 2,
-                "refresh_before_step": self._refresh_step_var.get(),
+                "settings_version": 5,
+                "refresh_before_step": False,
                 "auto_rotate_model": self._auto_rotate_var.get(),
                 "auto_republish_test": self._auto_republish_var.get(),
                 "hidden_workflows": self.hidden_workflows,
                 "pinned_workflows": getattr(self, "pinned_workflows", ["iPortfolio"]),
                 "workflow_targets": self._workflow_target_settings,
+                "active_workflow": getattr(
+                    self,
+                    "_last_workflow_name",
+                    self._active_workflow.name if self._active_workflow else "",
+                ),
             }
-            with open(self._get_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(settings, f, indent=2)
+            path = self._get_settings_path()
+            pending = path.with_suffix(".tmp")
+            with pending.open("w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=2, ensure_ascii=False)
+            pending.replace(path)
+            return True
         except Exception as e:
-            print(f"Error saving settings: {e}")
+            self._log(f"Could not save settings. {e}", "error")
+            return False
 
     def _load_settings(self):
         """Load GUI presets from JSON file"""
@@ -2577,6 +3595,18 @@ class AutoPromptGUI:
             try:
                 with open(spath, "r", encoding="utf-8") as f:
                     settings = json.load(f)
+                default_project_path = str(
+                    settings.get("default_project_path") or settings.get("project_path") or self._default_project_path
+                )
+                self._default_project_path = (
+                    str(Path.cwd()) if default_project_path.startswith(STUDIO_HOME) else default_project_path
+                )
+                self._default_mode = self._normalize_mode(
+                    settings.get("default_mode") or settings.get("mode") or self._default_mode
+                )
+                self._default_editor_key = self._normalize_editor_key(
+                    settings.get("default_editor") or settings.get("editor") or self._default_editor_key
+                )
                 targets = settings.get("workflow_targets", {})
                 if isinstance(targets, dict):
                     self._workflow_target_settings = {
@@ -2585,22 +3615,14 @@ class AutoPromptGUI:
                 
                 if "project_path" in settings:
                     self._project_var.set(settings["project_path"])
+                self._last_workflow_name = str(settings.get("active_workflow") or "").strip()
                 if "editor" in settings:
                     raw_editor = settings["editor"]
-                    matched_key = "antigravity"
-                    if raw_editor in self._editor_display_by_key:
-                        matched_key = raw_editor
-                    elif raw_editor in self._editor_key_by_display:
-                        matched_key = self._editor_key_by_display[raw_editor]
-                    else:
-                        for k, v in EditorBridge.EDITORS.items():
-                            if k.lower() in raw_editor.lower() or v.get("display", "").lower() in raw_editor.lower():
-                                matched_key = k
-                                break
-                    display = self._editor_display_by_key.get(matched_key, "Google Antigravity")
+                    matched_key = self._normalize_editor_key(raw_editor)
+                    display = self._editor_display_by_key.get(matched_key, self._editor_display_by_key.get("antigravity", "Antigravity IDE"))
                     self._editor_display_var.set(display)
                 if "mode" in settings:
-                    self._mode_var.set(settings["mode"])
+                    self._mode_var.set(self._normalize_mode(settings["mode"]))
                 if "global_delay" in settings:
                     self._global_delay_var.set(settings["global_delay"])
                 if "loop" in settings:
@@ -2615,32 +3637,34 @@ class AutoPromptGUI:
                     self._enable_overlay_var.set(settings["enable_overlay"])
                 if "use_ocr_click" in settings:
                     self._use_ocr_var.set(settings["use_ocr_click"])
-                # Older settings inherited a checked-by-default refresh toggle. Disable
-                # that legacy default once; retain an explicit choice saved by version 2.
-                if settings.get("settings_version", 1) >= 2:
-                    refresh_before_step = bool(settings.get("refresh_before_step", False))
-                else:
-                    refresh_before_step = False
-                self._refresh_step_var.set(refresh_before_step)
-                self.bridge.refresh_before_step = refresh_before_step
+                settings_version = int(settings.get("settings_version", 1) or 1)
+                # Per-step refresh is disabled for Google AI Studio so the chat
+                # session and generation state remain intact.
+                self._refresh_step_var.set(False)
+                self.bridge.refresh_before_step = False
+                auto_republish = bool(settings.get("auto_republish_test", False)) if settings_version >= 3 else False
+                self._auto_republish_var.set(auto_republish)
+                self.bridge.auto_republish_test = auto_republish
                 if "auto_rotate_model" in settings:
                     self._auto_rotate_var.set(settings["auto_rotate_model"])
                     self.bridge.auto_rotate_model = settings["auto_rotate_model"]
-                if "auto_republish_test" in settings:
-                    self._auto_republish_var.set(settings["auto_republish_test"])
-                    self.bridge.auto_republish_test = settings["auto_republish_test"]
                 if "context_agent" in settings:
-                    self._context_agent_var.set(settings["context_agent"])
-                    # Use a small delay or call directly if bridge is ready
-                    self._on_context_agent_toggle()
+                    # Legacy setting retained in the config for compatibility,
+                    # but workflow steps are never context-wrapped.
+                    self._context_agent_var.set(False)
+                    self.bridge.use_autopilot_context = False
                 if "provider" in settings:
-                    self._chat_provider_var.set(settings["provider"])
                     self.chatbot.set_provider(settings["provider"])
+                    self._chat_provider_var.set(self.chatbot.provider)
                 if "model" in settings:
                     self._chat_model_var.set(settings["model"])
                     self.chatbot.set_model(settings["model"])
-                if "api_key" in settings and settings["api_key"]:
-                    self.chatbot.set_api_key(settings["api_key"])
+                if "api_key" in settings:
+                    # Old versions wrote provider secrets in plaintext here.
+                    # Never reload that compromised value; remove it on disk.
+                    settings.pop("api_key", None)
+                    with open(spath, "w", encoding="utf-8") as sanitized:
+                        json.dump(settings, sanitized, indent=2, ensure_ascii=False)
                 if "hidden_workflows" in settings:
                     self.hidden_workflows = settings["hidden_workflows"]
                 if "pinned_workflows" in settings and isinstance(settings["pinned_workflows"], list):
@@ -2661,9 +3685,9 @@ class AutoPromptGUI:
         self._save_settings()
         self.root.destroy()
 
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     # AI CHATBOT
-    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+    # ═══════════════════════════════════════════════════
     def _toggle_chat_panel(self):
         """Show/hide the AI chat panel"""
         if self._chat_panel_visible:
@@ -2675,8 +3699,7 @@ class AutoPromptGUI:
             self._chat_panel_visible = True
             self._chat_toggle_btn.config(bg=COLORS["green"])
             if not self.chatbot.is_ready:
-                self._append_chat("Welcome! No-Cost AI (Pollinations) is ready to help.\n", "system")
-                self._append_chat("No keys or signup required.\n\n", "system")
+                self._append_chat("AI assistant is ready. Choose Groq or Pollinations and configure its own API key in Settings.\n\n", "system")
 
     def _send_chat_message(self):
         """Send the current input to the chatbot"""
@@ -2704,7 +3727,7 @@ class AutoPromptGUI:
 
     def _on_chat_response(self, response: str):
         """Called from background thread when chatbot responds"""
-        self.root.after(0, self._append_chat, f"ðŸ¤– {response}\n\n", "bot")
+        self.root.after(0, self._append_chat, f"🤖 {response}\n\n", "bot")
         
         steps = self._extract_steps_from_text(response)
         if steps:
@@ -2715,7 +3738,7 @@ class AutoPromptGUI:
         if not text: return []
         
         # Pre-clean smart quotes
-        t = text.replace("â€œ", "\"").replace("â€", "\"").replace("â€˜", "'").replace("â€™", "'")
+        t = text.replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
         
         # 1. Try to find the largest bracketed block
         s = t.find("[")
@@ -2782,7 +3805,7 @@ class AutoPromptGUI:
 
     def _on_chat_error(self, error: str):
         """Called from background thread on chatbot error"""
-        self.root.after(0, self._append_chat, f"âŒ {error}\n\n", "error")
+        self.root.after(0, self._append_chat, f"❌ {error}\n\n", "error")
 
     def _on_chat_status(self, status: str):
         """Called from background thread for status updates"""
@@ -2812,8 +3835,7 @@ class AutoPromptGUI:
                 name = f"AI_{datetime.now().strftime('%H%M%S')}"
                 wf = Workflow(name=name, description="Steps from chat")
                 self._all_workflows[name] = wf
-                self._active_workflow = wf
-                self._populate_workflow_list()
+                self._select_workflow(name)
             
             for s in steps:
                 prompt_val = ""
@@ -2835,14 +3857,14 @@ class AutoPromptGUI:
                     wf.add_step(WorkflowStep(name=name_val, prompt=prompt_val))
             
             self._render_steps()
-            self._append_chat(f"âœ… Loaded {len(steps)} steps into '{wf.name}'.\n\n", "system")
+            self._append_chat(f"✅ Loaded {len(steps)} steps into '{wf.name}'.\n\n", "system")
             
             if auto_start:
                 # Give a moment for the UI to update
                 self.root.after(1000, self._run_workflow)
 
         except Exception as e:
-            self._append_chat(f"âŒ Failed to apply steps: {e}\n\n", "error")
+            self._append_chat(f"❌ Failed to apply steps: {e}\n\n", "error")
 
     def _show_apply_steps_button(self, json_data: str):
         """Show a button in the chat display to apply the detected steps"""
@@ -2850,7 +3872,7 @@ class AutoPromptGUI:
         # Auto-pilot awareness
         auto_start = self._auto_pilot_var.get()
         btn = tk.Button(
-            self._chat_display, text="ðŸ“‹ Load these steps" + (" & Run" if auto_start else ""), 
+            self._chat_display, text="📋 Load these steps" + (" & Run" if auto_start else ""),
             font=("Segoe UI", 9, "bold"),
             bg=COLORS["green"] if auto_start else COLORS["accent"], fg="#ffffff",
             activebackground=COLORS["green_dim"] if auto_start else COLORS["accent_hover"], 
@@ -2904,7 +3926,7 @@ class AutoPromptGUI:
     def _ai_generate_workflow(self, task_override: str = None):
         """Send task to AI and process response into steps"""
         if not self.chatbot.is_ready:
-            self._append_chat("âš ï¸ AI Chatbot not ready.\n\n", "error")
+            self._append_chat("⚠️ AI Chatbot not ready.\n\n", "error")
             return
 
         task = task_override
@@ -2919,13 +3941,13 @@ class AutoPromptGUI:
                 task = user_msgs[-1]
         
         if not task:
-            self._append_chat("âš ï¸ Please describe the workflow in the chat first.\n\n", "error")
+            self._append_chat("⚠️ Please describe the workflow in the chat first.\n\n", "error")
             if not self._chat_panel_visible: self._toggle_chat_panel()
             return
 
         self._chat_input.delete("1.0", tk.END)
         self._append_chat(f"You: Generate workflow for: {task}\n", "user")
-        self._chat_status_var.set("ðŸ¤” Generating...")
+        self._chat_status_var.set("🤔 Generating...")
 
         def handle_generate(reply: str):
             try:
@@ -2982,13 +4004,13 @@ class AutoPromptGUI:
                     # We don't append a message here anymore because 
                     # _on_chat_response (on_response) now always runs first
                     # and adds the bot's reply and the "Load" button.
-                    self._chat_status_var.set("ðŸŸ¢ Ready")
+                    self._chat_status_var.set("🟢 Ready")
                 
                 self.root.after(0, update_ui)
                 
             except Exception as e:
-                self.root.after(0, self._append_chat, f"âŒ Failed to parse generated steps: {e}\n  Response preview: {reply[:100]}...\n\n", "error")
-                self.root.after(0, self._chat_status_var.set, "ðŸŸ¢ Ready")
+                self.root.after(0, self._append_chat, f"❌ Failed to parse generated steps: {e}\n  Response preview: {reply[:100]}...\n\n", "error")
+                self.root.after(0, self._chat_status_var.set, "🟢 Ready")
 
         self.chatbot.generate_workflow_prompts(task, callback=handle_generate)
 
@@ -3002,7 +4024,7 @@ class AutoPromptGUI:
             messagebox.showwarning("Sync Project", "Please select a valid project directory first.")
             return
             
-        self._append_chat("ðŸ” Scanning project for context (README, TODO, CHANGELOG)...\n", "system")
+        self._append_chat("🔍 Scanning project for context (README, TODO, CHANGELOG)...\n", "system")
         
         context_parts = []
         target_files = [
@@ -3022,24 +4044,24 @@ class AutoPromptGUI:
                             context_parts.append(f"--- FILE: {filename} ---\n{content}\n")
                             found_any = True
                 except Exception as e:
-                    self._append_chat(f"âš ï¸ Error reading {filename}: {e}\n", "error")
+                    self._append_chat(f"⚠️ Error reading {filename}: {e}\n", "error")
         
         if found_any:
             full_context = "\n".join(context_parts)
             self.chatbot.set_project_context(full_context)
-            self._append_chat("âœ… Project context synced! AI now knows your README, TODO, and CHANGELOG.\n\n", "system")
-            self._chat_status_var.set("ðŸŸ¢ Project Synced")
+            self._append_chat("✅ Project context synced! AI now knows your README, TODO, and CHANGELOG.\n\n", "system")
+            self._chat_status_var.set("🟢 Project Synced")
         else:
-            self._append_chat("â“ No README, TODO, or CHANGELOG files found in project root.\n\n", "system")
+            self._append_chat("❓ No README, TODO, or CHANGELOG files found in project root.\n\n", "system")
 
     def _ai_refine_prompt(self, index: int = 0):
         """Ask AI to refine a specific step's prompt"""
         if not self.chatbot.is_ready:
-            self._append_chat("âš ï¸ AI Chatbot not ready.\n\n", "error")
+            self._append_chat("⚠️ AI Chatbot not ready.\n\n", "error")
             return
 
         if not self._active_workflow or not (0 <= index < len(self._active_workflow.steps)):
-            self._append_chat("âš ï¸ Invalid step selected for refinement.\n\n", "error")
+            self._append_chat("⚠️ Invalid step selected for refinement.\n\n", "error")
             return
 
         step = self._active_workflow.steps[index]
@@ -3052,8 +4074,8 @@ class AutoPromptGUI:
             def update_ui():
                 self._active_workflow.steps[index].prompt = reply.strip()
                 self._render_steps()
-                self._append_chat(f"ðŸ¤– I've updated Step {index+1} in the workflow editor! âœ¨\n\n", "bot")
-                self._chat_status_var.set("ðŸŸ¢ Ready")
+                self._append_chat(f"🤖 I've updated Step {index+1} in the workflow editor! ✨\n\n", "bot")
+                self._chat_status_var.set("🟢 Ready")
             self.root.after(0, update_ui)
 
         self.chatbot.refine_prompt(step.prompt, callback=handle_refine)

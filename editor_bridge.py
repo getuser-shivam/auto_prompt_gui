@@ -12,6 +12,7 @@ import time
 import shutil
 import threading
 import uuid
+import re
 from pathlib import Path
 from typing import Optional, List, Dict, Callable, Tuple, Any
 from datetime import datetime
@@ -72,9 +73,10 @@ def get_context_analyzer_class():
 logger = logging.getLogger(__name__)
 
 try:
-    from playwright_browser_manager import get_playwright_manager
+    from playwright_browser_manager import get_playwright_manager, is_google_ai_studio_quota_error
 except ImportError:
     get_playwright_manager = None
+    is_google_ai_studio_quota_error = lambda _message: False
 
 
 class EditorBridge:
@@ -82,16 +84,17 @@ class EditorBridge:
 
     _window_assignment_lock = threading.RLock()
     _window_assignments: Dict[str, int] = {}
+    _window_assignment_paths: Dict[str, str] = {}
     _interaction_locks: Dict[Any, threading.RLock] = {}
 
     EDITORS = {
         "antigravity": {
-            "display": "Antigravity",
+            "display": "Antigravity IDE",
             "process_names": ["antigravity", "antigravity.exe", "Antigravity.exe"],
             "task_dir": ".gemini",
             "task_file": "task.md",
             "icon": "⚡",
-            "chat_hotkey": "ctrl+l",  # open main Gemini AI chat panel (Ctrl+I is inline chat)
+            "chat_hotkey": "",
             "thinking_keywords": ["thinking", "generating", "loading", "processing", "researching", "waiting", "input"],
         },
         "windsurf": {
@@ -189,7 +192,8 @@ class EditorBridge:
         self.use_ocr_click = True
         self.refresh_before_step = False  # Keep the AI Studio chat session alive between workflow steps
         self.auto_rotate_model = True    # Auto-switch to another available model if quota is exceeded
-        self.auto_republish_test = True  # Auto-publish or republish after workflow completion
+        self.auto_republish_test = False  # Publishing is manual unless explicitly enabled in settings
+        self.configured_browser_url = ""
         self.detected_browser_url = ""   # Stores last detected browser URL
         self.last_ai_studio_error = None # Stores last detected Google AI Studio error
         self._model_rotation_count = 0
@@ -198,9 +202,16 @@ class EditorBridge:
         self._ai_studio_current_model = ""
         self._pre_prompt_errors = set()
         self._log_history: List[Dict] = []
+        self._antigravity_new_conversation_required = True
+        self._antigravity_project_id = ""
+        self._antigravity_conversation_id = ""
+        self._antigravity_message_input = None
+        self._antigravity_expected_user_message_count = None
+        self._antigravity_wait_baseline = None
+        self._antigravity_target_lock = threading.RLock()
 
         # Auto-interact settings
-        self._completion_timeout = 300  # max seconds to wait per step
+        self._completion_timeout = 2700  # Allow long AI Studio builds up to 45 minutes
         self._poll_interval = 2.0  # seconds between completion checks
         self._post_completion_delay = 2.0  # cooldown after AI finishes
         self._cancel_wait = threading.Event()  # to cancel waiting early
@@ -218,6 +229,19 @@ class EditorBridge:
         self._visual_detector = None
         self._context_analyzer = None
         self.use_autopilot_context = False
+
+    def begin_workflow(self, *, resume: bool = False) -> None:
+        """Reset the Antigravity chat target for a new run, preserving it on resume."""
+        if self._editor != "antigravity":
+            return
+        with self._antigravity_target_lock:
+            self._antigravity_new_conversation_required = not resume
+            if not resume:
+                self._antigravity_project_id = ""
+                self._antigravity_conversation_id = ""
+                self._antigravity_message_input = None
+            self._antigravity_expected_user_message_count = None
+            self._antigravity_wait_baseline = None
 
     @property
     def visual_detector(self):
@@ -239,6 +263,7 @@ class EditorBridge:
 
     @project_path.setter
     def project_path(self, value):
+        previous_path = str(self._project_path.resolve()) if getattr(self, "_project_path", None) else ""
         if value:
             try:
                 self._project_path = Path(value).resolve()
@@ -246,6 +271,22 @@ class EditorBridge:
                 self._project_path = Path.cwd().resolve()
         else:
             self._project_path = Path.cwd().resolve()
+        new_path = str(self._project_path)
+        if previous_path and os.path.normcase(previous_path) != os.path.normcase(new_path):
+            if hasattr(self, "_antigravity_target_lock"):
+                with self._antigravity_target_lock:
+                    with self._window_assignment_lock:
+                        self._window_assignments.pop(self.browser_session_id, None)
+                        self._window_assignment_paths.pop(self.browser_session_id, None)
+                    self._antigravity_new_conversation_required = True
+                    self._antigravity_project_id = ""
+                    self._antigravity_conversation_id = ""
+                    self._antigravity_message_input = None
+                    self._antigravity_expected_user_message_count = None
+            else:
+                with self._window_assignment_lock:
+                    self._window_assignments.pop(self.browser_session_id, None)
+                    self._window_assignment_paths.pop(self.browser_session_id, None)
         # Update context analyzer path if it was already instantiated
         if self._context_analyzer is not None:
             self._context_analyzer.project_path = self._project_path
@@ -273,7 +314,7 @@ class EditorBridge:
 
     @property
     def is_connected(self) -> bool:
-        """Determines if the current editor window is visibly attached and running"""
+        """Report a real automation connection, not merely a matching window."""
         # If not a web browser or specialized target, fallback to generic running check
         if self._editor not in ["google_ai_studio"]:
             return self.is_editor_running()
@@ -287,17 +328,7 @@ class EditorBridge:
                     return True
             except Exception:
                 pass
-        
-        # For Google AI Studio, ensure a window matching the title is found
-        hwnd = self._find_editor_window()
-        if not hwnd:
-            return False
-        # Opportunistically detect and store current browser URL
-        try:
-            self.detect_browser_url(hwnd)
-        except Exception:
-            pass
-        return True
+        return False
 
     @mode.setter
     def mode(self, value: str):
@@ -357,12 +388,10 @@ class EditorBridge:
 
     def send_and_wait(self, prompt: str) -> str:
         """Run one complete interaction without interleaving prompts in a shared editor window."""
-        if self._editor == "google_ai_studio" and get_playwright_manager:
-            try:
-                if get_playwright_manager(self.browser_session_id).is_connected():
-                    return self._send_and_wait_locked(prompt)
-            except Exception:
-                pass
+        if self._editor == "google_ai_studio":
+            # Studio automation is DOM-only. Never fall through to OS window
+            # detection when CDP is unavailable; report the real connection error.
+            return self._send_and_wait_locked(prompt)
         hwnd = self._find_editor_window()
         with self._interaction_lock(hwnd):
             return self._send_and_wait_locked(prompt)
@@ -372,17 +401,15 @@ class EditorBridge:
         Convenience method for auto_interact: send and block until done.
         Returns only after the conversation is confirmed done.
         """
-        # Inject context only if autopilot is enabled, editor is antigravity, AND path exists
-        if self.use_autopilot_context and self._editor == "antigravity":
-            try:
-                if self._project_path and self._project_path.exists():
-                    prompt = self.context_analyzer.enhance_prompt(prompt)
-            except Exception:
-                pass
-            
+        # Workflow steps must remain exactly as authored. In particular, do
+        # not prepend README/Git context here: that creates an extra, repeated
+        # <project_context> message in Antigravity and can desynchronize step
+        # boundaries. Context collection remains available to explicit UI
+        # features, but never alters a submitted workflow prompt.
         old_mode = self.mode
         self.mode = "auto_interact"
-        self._cancel_wait.clear()
+        if self._cancel_wait.is_set():
+            return "Workflow cancelled before the next prompt was sent."
 
         # Codex — use CLI if mode is 'terminal', otherwise standard GUI paths
         if self._editor == "codex" and self._mode == "terminal":
@@ -391,28 +418,71 @@ class EditorBridge:
             self._emit_status("done", "Codex CLI finished")
             return result
 
-        # Guard: Ensure any ongoing Google AI Studio conversation is finished before refreshing or sending
-        if self._editor == "google_ai_studio":
-            hwnd = self._find_editor_window()
-            gen_check = self._check_google_ai_studio_generation(hwnd)
-            if gen_check.get("is_generating"):
-                r_text = gen_check.get("running_text") or "ongoing generation"
-                self._log(f"Previous conversation is still generating ({r_text}). Waiting for it to finish before proceeding...", "info")
-                self._emit_status("waiting", f"🔵 Previous generation still running ({r_text}). Waiting before next send...")
-                wait_res = self._wait_for_google_ai_studio_completion(hwnd)
-                if wait_res == "cancelled":
-                    return "⏹ Wait cancelled"
-                elif wait_res and wait_res.startswith("error:"):
-                    return f"❌ {wait_res}"
+        # Keep browser steps sequential. Query the live DOM and wait for the current
+        # response; do not run UIA/OCR before sending to Google AI Studio.
+        if self._editor == "google_ai_studio" and get_playwright_manager:
+            try:
+                pw = get_playwright_manager(self.browser_session_id)
+                if pw.is_connected():
+                    gen_check = pw.get_chat_status()
+                    self._verify_studio_target(pw, gen_check)
+                    if gen_check.get("is_generating"):
+                        running = gen_check.get("status_text") or "active generation"
+                        detail = f"Previous AI Studio response is still running ({running}). Waiting before the next step."
+                        self._log(detail, "info")
+                        self._emit_status("waiting", detail)
+                        wait_res = pw.wait_for_completion(
+                            timeout_s=max(getattr(self, "_completion_timeout", 2700), 2700),
+                            status_callback=self._emit_status,
+                            cancel_event=self._cancel_wait,
+                            auto_rotate=getattr(self, "auto_rotate_model", True),
+                        )
+                        if wait_res == "cancelled":
+                            return "Wait cancelled"
+                        if wait_res == "retry_with_new_model":
+                            chat = pw.get_chat_status()
+                            model = chat.get("last_model") or chat.get("model") or "a lower model"
+                            return (
+                                f"error: The previous AI Studio response hit quota and switched to {model}. "
+                                "This workflow stopped before sending the next step so it cannot skip unfinished work."
+                            )
+                        if wait_res == "timeout":
+                            return "error: The previous AI Studio response did not finish before the timeout."
+                        if wait_res.startswith("error:"):
+                            return wait_res
+                    elif pw.continue_pending_plan(status_callback=self._emit_status):
+                        detail = "AI Studio has a pending App Builder plan. Proceeding before sending the next workflow step."
+                        self._log(detail, "info")
+                        wait_res = pw.wait_for_completion(
+                            timeout_s=max(getattr(self, "_completion_timeout", 2700), 2700),
+                            status_callback=self._emit_status,
+                            cancel_event=self._cancel_wait,
+                            auto_rotate=getattr(self, "auto_rotate_model", True),
+                        )
+                        if wait_res == "cancelled":
+                            return "Wait cancelled"
+                        if wait_res == "retry_with_new_model":
+                            chat = pw.get_chat_status()
+                            model = chat.get("last_model") or chat.get("model") or "a lower model"
+                            return (
+                                f"error: The pending AI Studio plan hit quota and switched to {model}. "
+                                "This workflow stopped before sending the next step."
+                            )
+                        if wait_res == "timeout":
+                            return "error: The pending AI Studio plan did not finish before the timeout."
+                        if wait_res.startswith("error:"):
+                            return wait_res
+            except Exception as exc:
+                message = f"Could not confirm the previous AI Studio conversation state: {exc}"
+                self._emit_status("error", message)
+                return f"error: {message}"
 
-        # Refresh page before each step for Google AI Studio only
-        if self._editor == "google_ai_studio" and getattr(self, "refresh_before_step", False):
-            self.refresh_google_ai_studio()
+        # AI Studio refresh is opt-in and disabled by the Portfolio settings.
 
         self._emit_status("typing", "Typing prompt into editor...")
 
         # Send the prompt into editor chat (with automated model rotation retry support)
-        max_model_retries = 4
+        max_model_retries = 12  # hard safety cap; model rotation itself never wraps upward
         retry_count = 0
         send_result = ""
         done = ""
@@ -421,7 +491,9 @@ class EditorBridge:
             if self._cancel_wait.is_set():
                 return "⏹ Wait cancelled"
 
-            send_result = self._send_via_auto_interact(prompt)
+            send_result = self._send_via_auto_interact(prompt, retrying_after_quota=retry_count > 0)
+            if self._cancel_wait.is_set():
+                return f"{send_result} → Workflow cancelled by user."
             if self._editor == "google_ai_studio":
                 self._ai_studio_prompt_count += 1
 
@@ -432,7 +504,8 @@ class EditorBridge:
                 retry_count += 1
                 self._emit_status("typing", f"🔄 Model rotated. Retrying prompt (attempt {retry_count}/{max_model_retries})...")
                 self._log(f"Quota exceeded: Auto-rotated model, retrying prompt ({retry_count}/{max_model_retries})...", "warning")
-                time.sleep(1.5)
+                if self._cancel_wait.wait(timeout=1.5):
+                    return f"{send_result} → Workflow cancelled by user."
                 continue
 
             break
@@ -448,14 +521,29 @@ class EditorBridge:
 
         # Step 3: Post-completion cooldown
         self._emit_status("cooldown", f"AI done. Cooling down {self._post_completion_delay}s...")
-        time.sleep(self._post_completion_delay)
+        if self._cancel_wait.wait(timeout=self._post_completion_delay):
+            return f"{send_result} → Workflow cancelled by user."
 
         self._emit_status("done", "Step complete")
         return f"{send_result} → ✅ AI conversation completed"
 
     def cancel_wait(self):
-        """Cancel the current wait-for-completion"""
+        """Cancel the current workflow wait and stop an active Studio response."""
         self._cancel_wait.set()
+        if self._editor == "google_ai_studio" and get_playwright_manager:
+            def _stop_studio_generation():
+                try:
+                    pw = get_playwright_manager(self.browser_session_id)
+                    if pw.is_connected():
+                        pw.stop_generation()
+                except Exception as exc:
+                    logger.debug("Could not stop the active AI Studio response: %s", exc)
+
+            threading.Thread(target=_stop_studio_generation, daemon=True).start()
+
+    def reset_cancel_wait(self):
+        """Clear cancellation only when a new workflow is explicitly started."""
+        self._cancel_wait.clear()
 
     def _emit_status(self, status: str, detail: str):
         """Notify the GUI of status changes"""
@@ -474,20 +562,30 @@ class EditorBridge:
             parts.append(state["usage_text"])
         return " | ".join(parts)
 
-    def _send_with_playwright(self, pw, prompt: str, state=None) -> str:
+    def _send_with_playwright(self, pw, prompt: str, state=None, *, retrying_after_quota=False) -> str:
         state = state or pw.get_chat_status()
         remaining = state.get("usage_remaining")
-        if self.auto_rotate_model and remaining is not None and remaining <= 1:
+        # The previous model's quota message can remain in the transcript after a
+        # verified switch. Give the new model this retry before rotating again.
+        if self.auto_rotate_model and not retrying_after_quota and remaining is not None and remaining <= 1:
             self._emit_status("typing", f"Only {remaining} AI Studio request(s) remain on this model. Switching before send...")
             if pw.rotate_model():
                 self._ai_studio_quota_switch_count += 1
                 try:
                     state = pw.get_chat_status()
-                    self._ai_studio_current_model = state.get("model", "")
+                    self._ai_studio_current_model = state.get("last_model") or state.get("model", "")
+                    if self._ai_studio_current_model:
+                        state["model"] = self._ai_studio_current_model
                 except Exception:
                     pass
                 self._emit_status("waiting", self._format_ai_studio_usage(state))
-        return pw.send_prompt(prompt)
+        return pw.send_prompt(prompt, cancel_event=self._cancel_wait, state=state)
+
+    def _verify_studio_target(self, pw, state: Dict[str, Any]) -> None:
+        if self.configured_browser_url and not pw.matches_target(self.configured_browser_url, state.get("url", "")):
+            raise RuntimeError("Click Connect / Open Studio to open the URL saved for this workflow.")
+        if self.configured_browser_url and state.get("requires_login"):
+            raise RuntimeError("Sign in to Google AI Studio in the connected browser and try again.")
 
     def _send_via_clipboard(self, prompt: str) -> str:
         """Copy prompt to clipboard and optionally focus editor"""
@@ -611,33 +709,28 @@ class EditorBridge:
 
         accessibility_flag = "--force-renderer-accessibility"
         launch_commands = {
-            "antigravity": ["antigravity", accessibility_flag, target],
+            "antigravity": ["antigravity", "--new-window", accessibility_flag, target],
             "windsurf": ["windsurf", accessibility_flag, target],
             "windsurf_next": ["windsurf-next", accessibility_flag, target],
             "cursor": ["cursor", accessibility_flag, target],
             "vscode": ["code", accessibility_flag, target],
             "codex": ["codex", "--cd", target],
-            "google_ai_studio": ["explorer", "https://aistudio.google.com/"],
+            "google_ai_studio": None,
         }
 
         cmd = launch_commands.get(self._editor)
-        if not cmd:
+        if not cmd and self._editor != "google_ai_studio":
             return False
 
         try:
             # Handle Web/URL based editors
             if self._editor == "google_ai_studio":
-                url = target if (target.startswith("http://") or target.startswith("https://")) else "https://aistudio.google.com/"
-                if get_playwright_manager:
-                    try:
-                        pw = get_playwright_manager(self.browser_session_id)
-                        if pw.launch_ai_studio_browser(url):
-                            self._log(f"Launched Google AI Studio automated browser via Playwright DOM: {url}", "success")
-                            return True
-                    except Exception as e:
-                        logger.warning(f"Playwright browser launch failed: {e}")
-                self._log(f"Opening Google AI Studio project URL: {url}", "info")
-                subprocess.Popen(["explorer", url], shell=False)
+                if not get_playwright_manager:
+                    raise RuntimeError("Google AI Studio requires the Playwright browser engine.")
+                pw = get_playwright_manager(self.browser_session_id)
+                url = workspace_path or self.configured_browser_url or "https://aistudio.google.com/"
+                if not pw.launch_ai_studio_browser(url):
+                    raise RuntimeError(pw.get_connection_error() or "The saved Studio URL could not be opened.")
                 return True
 
             if self._editor == "codex":
@@ -676,7 +769,9 @@ class EditorBridge:
                     )
                     return True
                 else:
-                    subprocess.Popen([exe_path, accessibility_flag, target], shell=False)
+                    launch_args = cmd.copy()
+                    launch_args[0] = exe_path
+                    subprocess.Popen(launch_args, shell=False)
                     return True
 
             # Fallback: try common install paths on Windows
@@ -718,7 +813,9 @@ class EditorBridge:
                             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
                         )
                     else:
-                        subprocess.Popen([path, accessibility_flag, target], shell=False)
+                        launch_args = cmd.copy()
+                        launch_args[0] = path
+                        subprocess.Popen(launch_args, shell=False)
                     return True
 
             logger.warning(f"Could not find {self._editor} executable")
@@ -788,140 +885,1023 @@ class EditorBridge:
         """Clear the send history"""
         self._log_history.clear()
 
+    @staticmethod
+    def _uia_value(control) -> str:
+        """Read a UIA value with a legacy accessibility fallback.
+
+        Electron/Chromium documents can briefly expose an empty ValuePattern
+        while their accessibility tree is refreshing. The legacy pattern often
+        still carries the current URL during that interval.
+        """
+        for pattern_name in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
+            try:
+                pattern = getattr(control, pattern_name)()
+                value = str(getattr(pattern, "Value", "") or "").strip() if pattern else ""
+                if value:
+                    return value
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
+    def _uia_attr(control, name: str, default=None):
+        """Read a UIA property defensively; Electron providers can throw COM errors mid-refresh."""
+        try:
+            return getattr(control, name)
+        except Exception as exc:
+            logger.debug("Transient UIA property read failed (%s): %s", name, exc)
+            return default
+
+    @classmethod
+    def _uia_descendants(cls, root, *, max_depth: int = 45, max_nodes: int = 8000):
+        """Yield a bounded UI Automation subtree in visual tree order."""
+        from collections import deque
+
+        queue = deque([(root, 0)])
+        visited = 0
+        while queue and visited < max_nodes:
+            control, depth = queue.popleft()
+            visited += 1
+            yield control
+            if depth >= max_depth:
+                continue
+            try:
+                queue.extend((child, depth + 1) for child in control.GetChildren())
+            except Exception:
+                continue
+
+    def _antigravity_document(self, hwnd):
+        """Find Antigravity's active web document through its accessibility tree."""
+        import uiautomation as auto
+
+        root = auto.ControlFromHandle(hwnd)
+        if not root or not root.Exists(0.5, 0.1):
+            raise RuntimeError("Antigravity's accessibility tree is unavailable.")
+        documents = []
+        for control in self._uia_descendants(root):
+            control_type = self._uia_attr(control, "ControlTypeName", "")
+            name = str(self._uia_attr(control, "Name", "") or "")
+            automation_id = str(self._uia_attr(control, "AutomationId", "") or "")
+            if control_type == "DocumentControl" and (
+                automation_id == "RootWebArea" or name == "Antigravity"
+            ):
+                documents.append(control)
+        for document in documents:
+            url = self._uia_value(document)
+            if url.startswith("http://127.0.0.1:") or url.startswith("http://localhost:"):
+                return document
+        for document in documents:
+            if self._uia_attr(document, "Name", "") == "Antigravity":
+                return document
+        raise RuntimeError("Could not inspect the Antigravity chat screen. The prompt was not sent.")
+
+    def _antigravity_project_matches(self, hwnd, project_name: str) -> bool:
+        """Match a window to the selected Antigravity project using its live UI."""
+        try:
+            document = self._antigravity_document(hwnd)
+            controls = list(self._uia_descendants(document))
+            expected = project_name.strip().casefold()
+            for control in controls:
+                control_type = self._uia_attr(control, "ControlTypeName", "")
+                if control_type not in ("ButtonControl", "HyperlinkControl"):
+                    continue
+                name = str(self._uia_attr(control, "Name", "") or "").strip()
+                if name.casefold() == f"select project, current: {expected}".casefold():
+                    return True
+                if name.casefold() == f"project: {expected}".casefold():
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _find_antigravity_project_link(self, document, project_name: str):
+        """Find the New Conversation link inside the exact project section."""
+        matches = {}
+        for section in self._uia_descendants(document):
+            if section.ControlTypeName != "GroupControl":
+                continue
+            descendants = list(self._uia_descendants(section, max_depth=3, max_nodes=100))
+            has_project = any(
+                control.ControlTypeName == "TextControl"
+                and (control.Name or "").strip().casefold() == project_name.casefold()
+                for control in descendants
+            )
+            links = [
+                control for control in descendants
+                if control.ControlTypeName == "HyperlinkControl"
+                and (control.Name or "").strip() == "New Conversation in Project"
+            ]
+            if not has_project or len(links) != 1:
+                continue
+            href = self._uia_value(links[0])
+            try:
+                from urllib.parse import parse_qs, urlsplit
+                project_id = parse_qs(urlsplit(href).query).get("project", [""])[0]
+            except Exception:
+                project_id = ""
+            if project_id:
+                matches.setdefault(project_id, links[0])
+
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Antigravity does not expose one unambiguous project entry for '{project_name}'. "
+                "Open that folder as an Antigravity project, then retry."
+            )
+        project_id, link = next(iter(matches.items()))
+        return link, project_id
+
+    def _antigravity_page_state(self, hwnd) -> Dict[str, Any]:
+        last_error = None
+        for attempt in range(3):
+            try:
+                return self._antigravity_page_state_once(hwnd)
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.12)
+        raise RuntimeError(
+            f"Antigravity accessibility read was temporarily unavailable: {last_error}"
+        ) from last_error
+
+    def _antigravity_page_state_once(self, hwnd) -> Dict[str, Any]:
+        from urllib.parse import parse_qs, urlsplit
+
+        document = self._antigravity_document(hwnd)
+        url = self._uia_value(document)
+        parsed = urlsplit(url)
+        controls = list(self._uia_descendants(document))
+        message_input = None
+        conversation_button = None
+        selected_project = ""
+        user_message_count = 0
+        project_breadcrumb = ""
+        for control in controls:
+            control_type = self._uia_attr(control, "ControlTypeName", "")
+            name = str(self._uia_attr(control, "Name", "") or "").strip()
+            if (
+                message_input is None
+                and control_type in ("ComboBoxControl", "EditControl", "DocumentControl")
+                and name.casefold() == "message input"
+            ):
+                message_input = control
+            if conversation_button is None and control_type == "ButtonControl" and name.startswith("Conversation:"):
+                conversation_button = control
+            if not selected_project and control_type == "ButtonControl" and name.startswith("Select project, current:"):
+                selected_project = name.split("Select project, current:", 1)[-1].strip()
+            if name.casefold() == "you said":
+                user_message_count += 1
+            if not project_breadcrumb and control_type == "HyperlinkControl" and name.startswith("Project:"):
+                project_breadcrumb = name.split("Project:", 1)[-1].strip()
+        conversation_match = re.search(r"/c/([^/?#]+)", parsed.path)
+        conversation_id = conversation_match.group(1) if conversation_match else ""
+        return {
+            "url": url,
+            "project_id": parse_qs(parsed.query).get("project", [""])[0],
+            "conversation_id": conversation_id,
+            "message_input": message_input,
+            "conversation_button": conversation_button,
+            "selected_project": selected_project,
+            "project_breadcrumb": project_breadcrumb,
+            "user_message_count": user_message_count,
+            # A new conversation can still expose a stale Conversation button
+            # while Antigravity refreshes its navigation tree. The local route
+            # is authoritative: the project home route has no /c/<id> segment.
+            "is_home": parsed.path in ("", "/") and not conversation_id,
+        }
+
+    def _antigravity_state_matches_project(self, hwnd, state, project_id: str) -> bool:
+        """Verify a project by route when available, or its explicit UI selection otherwise."""
+        live_project_id = (state or {}).get("project_id", "")
+        if live_project_id:
+            return live_project_id == project_id
+        # Recent Antigravity builds sometimes omit the local URL from UIA even
+        # though the selected project control remains accessible. Accept that
+        # layout only when the project is explicitly selected in this window.
+        return bool(
+            project_id
+            and (state or {}).get("message_input") is not None
+            and self._antigravity_project_matches(hwnd, self._project_path.name)
+        )
+
+    @staticmethod
+    def _antigravity_same_verified_chat(state, project_name: str, conversation_id: str) -> bool:
+        """Allow route-ID churn only when both the exact project and chat remain visible."""
+        if not state or not conversation_id:
+            return False
+        visible_project = (
+            state.get("selected_project") or state.get("project_breadcrumb") or ""
+        ).strip().casefold()
+        return bool(
+            visible_project == str(project_name or "").strip().casefold()
+            and state.get("conversation_id") == conversation_id
+        )
+
+    @staticmethod
+    def _antigravity_route_is_fresh(state, previous_conversation_id: str = "") -> bool:
+        """Accept either the project home or a newly-created empty chat route."""
+        conversation_id = state.get("conversation_id", "")
+        if (
+            state.get("is_home")
+            and not conversation_id
+            and state.get("user_message_count", 0) == 0
+        ):
+            return True
+        return bool(
+            conversation_id
+            and conversation_id != previous_conversation_id
+            and state.get("user_message_count", 0) == 0
+        )
+
+    @classmethod
+    def _uia_descendants_in_order(cls, root, *, max_depth: int = 45, max_nodes: int = 10000):
+        """Yield UIA controls in document order for transcript parsing."""
+        stack = [(root, 0)]
+        visited = 0
+        while stack and visited < max_nodes:
+            control, depth = stack.pop()
+            visited += 1
+            yield control
+            if depth >= max_depth:
+                continue
+            try:
+                children = control.GetChildren()
+                stack.extend((child, depth + 1) for child in reversed(children))
+            except Exception:
+                continue
+
+    @staticmethod
+    def _antigravity_response_action_kind(name: str) -> str:
+        normalized = re.sub(r"[\W_]+", " ", str(name or "").casefold()).strip()
+        if re.search(r"\bcopy\b", normalized):
+            return "copy"
+        if re.search(r"\b(?:dislike|thumbs? down|bad response|not helpful)\b", normalized):
+            return "negative"
+        if re.search(r"\b(?:like|thumbs? up|good response|helpful)\b", normalized):
+            return "positive"
+        return ""
+
+    @staticmethod
+    def _antigravity_send_button_enabled(control) -> bool:
+        """Read the enabled state of Antigravity's send/submit button."""
+        try:
+            enabled = control.IsEnabled
+            if callable(enabled):
+                enabled = enabled()
+            return enabled is not False
+        except Exception:
+            # Some Electron UIA providers omit IsEnabled; presence still gives
+            # a useful ready signal when paired with the current reply.
+            return True
+
+    def _antigravity_conversation_snapshot(self, hwnd) -> Optional[Dict[str, Any]]:
+        """Read the latest user/agent turn and explicit completion marker from UIA."""
+        try:
+            document = self._antigravity_document(hwnd)
+            controls = list(self._uia_descendants_in_order(document))
+        except Exception as exc:
+            logger.debug("Could not read Antigravity transcript state: %s", exc)
+            return None
+
+        entries = []
+        background_task_count = None
+        composer_available = False
+        generation_active = False
+        send_button_ready = False
+        response_action_count = 0
+        for control in controls:
+            try:
+                name = (control.Name or "").strip()
+                control_type = control.ControlTypeName
+            except Exception:
+                continue
+            if not name:
+                continue
+
+            if (
+                name.casefold() == "message input"
+                and control_type in ("ComboBoxControl", "EditControl")
+            ):
+                composer_available = True
+            if (
+                control_type == "ButtonControl"
+                and re.fullmatch(
+                    r"(?:stop(?:\s+(?:generating|response|agent|execution))?|"
+                    r"cancel\s+(?:response|generation)|interrupt(?:\s+generation)?)",
+                    name,
+                    re.IGNORECASE,
+                )
+            ):
+                generation_active = True
+
+            if control_type == "ButtonControl":
+                normalized_name = re.sub(r"[\W_]+", " ", name.casefold()).strip()
+                if re.fullmatch(r"(?:send(?: message| prompt)?|submit(?: message)?|arrow upward)", normalized_name):
+                    send_button_ready = self._antigravity_send_button_enabled(control)
+
+            action_kind = self._antigravity_response_action_kind(name)
+            if action_kind and control_type in (
+                "ButtonControl", "HyperlinkControl", "CustomControl"
+            ):
+                response_action_count += 1
+                entries.append({"kind": "response_action", "action": action_kind, "text": name})
+                continue
+
+            # Antigravity exposes the sidebar task counter as an accessible
+            # label/button (for example, "Background Tasks 3"). Keep this
+            # separate from transcript text so a newly spawned delegated task
+            # cannot be mistaken for a finished prompt just because the
+            # composer has become ready.
+            if control_type in ("ButtonControl", "TextControl", "GroupControl"):
+                task_count_match = re.match(
+                    r"^background\s+tasks?\s*(?:\((\d+)\)|[:\-–]?\s*(\d+))?\s*$",
+                    name,
+                    re.IGNORECASE,
+                )
+                if task_count_match:
+                    count_text = next((value for value in task_count_match.groups() if value), None)
+                    if count_text is not None:
+                        background_task_count = int(count_text)
+                else:
+                    reverse_count_match = re.match(
+                        r"^(\d+)\s+background\s+tasks?\s*$", name, re.IGNORECASE
+                    )
+                    if reverse_count_match:
+                        background_task_count = int(reverse_count_match.group(1))
+
+            # Recent Antigravity builds expose transcript labels such as
+            # "You said" and "Agent said" as headings/custom text elements
+            # rather than TextControl. Match the exact accessible label
+            # regardless of its UIA role so a submitted turn is not missed.
+            if name.casefold() in ("you said", "agent said"):
+                kind = name.casefold()
+            # Antigravity has rendered these indicators as different UIA
+            # control types across releases. Match by their accessible name,
+            # rather than requiring ButtonControl, so a plan-progress marker
+            # cannot disappear from the completion check after a UI update.
+            elif re.match(r"^(worked|running) for\b", name, re.IGNORECASE):
+                kind = "completion_status"
+            elif re.match(r"^\d+\s*/\s*\d+\s+steps?\b", name, re.IGNORECASE):
+                kind = "response_text"
+            elif control_type == "ButtonControl" and re.search(
+                r"\b(?:finished|completed|passed|failed|cancelled|stopped)\b",
+                name,
+                re.IGNORECASE,
+            ):
+                # Antigravity exposes some final subtask/verification markers
+                # as buttons (for example, "Run full verification ... finished").
+                # Keep these in transcript order so the completion gate can
+                # distinguish an old progress update from its later result.
+                kind = "response_text"
+            elif control_type == "TextControl":
+                kind = "response_text"
+            else:
+                continue
+            entries.append({"kind": kind, "text": name})
+
+        user_indexes = [i for i, item in enumerate(entries) if item["kind"] == "you said"]
+        if not user_indexes:
+            return {
+                "user_count": 0,
+                "agent_after_latest_user": False,
+                "status": "",
+                "response_text": "",
+                "background_task_count": background_task_count,
+                "composer_available": composer_available,
+                "generation_active": generation_active,
+                "send_button_ready": send_button_ready,
+                "response_action_count": response_action_count,
+                "response_actions_visible": False,
+            }
+
+        latest_user_index = user_indexes[-1]
+        agent_indexes = [
+            i for i, item in enumerate(entries)
+            if item["kind"] == "agent said" and i > latest_user_index
+        ]
+        if not agent_indexes:
+            return {
+                "user_count": len(user_indexes),
+                "agent_after_latest_user": False,
+                "status": "",
+                "response_text": "",
+                "background_task_count": background_task_count,
+                "composer_available": composer_available,
+                "generation_active": generation_active,
+                "send_button_ready": send_button_ready,
+                "response_action_count": response_action_count,
+                "response_actions_visible": False,
+            }
+
+        latest_agent_index = agent_indexes[-1]
+        next_user_index = next(
+            (i for i in user_indexes if i > latest_agent_index), len(entries)
+        )
+        current_turn = entries[latest_agent_index + 1:next_user_index]
+        statuses = [item for item in current_turn if item["kind"] == "completion_status"]
+        latest_status = statuses[-1]["text"] if statuses else ""
+        # Inspect every accessible text node in this turn. Antigravity can put
+        # its "Worked for…" marker before the response body, so only reading
+        # nodes after that marker misses statements such as "still waiting for
+        # task-16 to finish" and lets the next workflow step start too early.
+        response_entries = current_turn
+        response_text = " ".join(
+            item["text"] for item in response_entries if item["kind"] == "response_text"
+        ).strip()
+        turn_actions = {
+            item.get("action") for item in current_turn
+            if item.get("kind") == "response_action"
+        }
+        response_actions_visible = "copy" in turn_actions and bool(
+            {"positive", "negative"} & turn_actions
+        )
+        return {
+            "user_count": len(user_indexes),
+            "agent_after_latest_user": True,
+            "status": latest_status,
+            "response_text": response_text,
+            "background_task_count": background_task_count,
+            "composer_available": composer_available,
+            "generation_active": generation_active,
+            "send_button_ready": send_button_ready,
+            "response_action_count": response_action_count,
+            "response_actions_visible": response_actions_visible,
+        }
+
+    @staticmethod
+    def _antigravity_reports_pending_work(response_text: str) -> bool:
+        text = re.sub(r"\s+", " ", response_text or "").casefold()
+        step_progress = list(re.finditer(r"\b(\d+)\s*/\s*(\d+)\s+steps?\b", text))
+        if step_progress:
+            current, total = (int(value) for value in step_progress[-1].groups())
+            if total > 0 and current < total:
+                return True
+        pending_patterns = (
+            r"\b(?:still\s+)?waiting\s+for\b",
+            r"\bawaiting\b.{0,160}\b(?:task|scan|job|process|subtask|completion|result)\b",
+            r"\b(?:task|scan|job|process|subtask)\b.{0,120}\b(?:still\s+running|running|in progress|pending|not finished|not complete|not completed)\b",
+            r"\b(?:still\s+)?(?:running|working)\s+in\s+the\s+background\b",
+            r"\b(?:has not|hasn't|is not|isn't)\s+(?:yet\s+)?(?:finished|completed|complete)\b",
+            r"\bworking through (?:the )?(?:remaining )?steps\b",
+        )
+        pending_matches = [
+            match
+            for pattern in pending_patterns
+            for match in re.finditer(pattern, text)
+        ]
+        if not pending_matches:
+            return False
+
+        # Agent responses can contain many progress updates followed by a
+        # final summary. A stale "waiting for..." sentence must not hold the
+        # workflow forever after that same category of work is later reported
+        # complete. Match the later completion to the kind of work that was
+        # pending; a completed test must not mask an unfinished Git scan.
+        completion_patterns = {
+            "history": (
+                r"\b(?:history|scan|blob(?:s)?|commit history)\b.{0,120}"
+                r"\b(?:passed|finished|completed|verified|succeeded|cleaned|scrubbed)\b",
+                r"\b(?:passed|finished|completed|verified|succeeded|cleaned|scrubbed)\b"
+                r".{0,120}\b(?:history|scan|blob(?:s)?|commit history)\b",
+            ),
+            "verification": (
+                r"\b(?:test(?:s)?|lint|build|verification|checks?)\b.{0,120}"
+                r"\b(?:passed|finished|completed|verified|succeeded)\b",
+                r"\b(?:passed|finished|completed|verified|succeeded)\b.{0,120}"
+                r"\b(?:test(?:s)?|lint|build|verification|checks?)\b",
+            ),
+            "task": (
+                r"\b(?:task|subtask|job|process|background work)\b.{0,120}"
+                r"\b(?:passed|finished|completed|verified|succeeded|done)\b",
+                r"\b(?:passed|finished|completed|verified|succeeded|done)\b.{0,120}"
+                r"\b(?:task|subtask|job|process|background work)\b",
+            ),
+            "general": (
+                r"\b(?:all|full|remaining|entire)\s+(?:work|tasks?|steps?|checks?|"
+                r"verification|response)\b.{0,120}\b(?:passed|finished|completed|verified|done)\b",
+                r"\b(?:work|tasks?|steps?|checks?|verification|response)\b.{0,80}"
+                r"\b(?:is|are|was|were)?\s*(?:finished|completed|verified|done)\b",
+            ),
+        }
+
+        for pending in pending_matches:
+            sentence_start = max(
+                text.rfind(mark, 0, pending.start()) for mark in ".!?"
+            ) + 1
+            sentence_end_candidates = [
+                index for mark in ".!?"
+                if (index := text.find(mark, pending.end())) >= 0
+            ]
+            sentence_end = min(sentence_end_candidates) if sentence_end_candidates else len(text)
+            nearby = text[sentence_start:sentence_end]
+            # Status chips are often rendered as their own sentence after a
+            # task description, e.g. "Running the full repository history
+            # check. Waiting for the command to finish." Include the
+            # immediately preceding sentence so this generic wait is matched
+            # to the work it describes and a later history-pass result can
+            # clear it.
+            previous_sentence_start = max(
+                text.rfind(mark, 0, max(0, sentence_start - 1))
+                for mark in ".!?"
+            ) + 1
+            preceding = text[previous_sentence_start:sentence_start]
+            pending_context = f"{preceding} {nearby}"
+            if re.search(r"\b(?:history|scan|blob(?:s)?|commit history)\b", pending_context):
+                category = "history"
+            elif re.search(r"\b(?:test(?:s)?|lint|build|verification|checks?)\b", pending_context):
+                category = "verification"
+            elif re.search(r"\b(?:task|subtask|job|process|background work)\b", pending_context):
+                category = "task"
+            else:
+                category = "general"
+
+            # Only later sentences are newer status updates. Text after the
+            # pending phrase in the same sentence may merely say that a task
+            # is waiting "to finish" or mention an unrelated completed check.
+            later_text = text[sentence_end + 1:] if sentence_end < len(text) else ""
+            if any(re.search(pattern, later_text) for pattern in completion_patterns[category]):
+                continue
+            return True
+
+        return False
+
+    @classmethod
+    def _antigravity_completion_gate(cls, baseline, snapshot) -> Tuple[bool, str]:
+        """Fail closed unless this prompt has a completed, non-pending agent reply."""
+        if baseline is None or snapshot is None:
+            return False, "Waiting for a readable Antigravity response state"
+        if snapshot.get("user_count", 0) <= baseline.get("user_count", 0):
+            return False, "Waiting for Antigravity to receive this step"
+        if not snapshot.get("agent_after_latest_user"):
+            return False, "Waiting for Antigravity's response to this step"
+
+        response = snapshot.get("response_text", "")
+        if re.search(r"\b(?:user cancelled agent execution|response was cancelled|generation cancelled)\b", response, re.IGNORECASE):
+            return False, "Antigravity cancelled this step"
+
+        status = (snapshot.get("status") or "").casefold()
+        if status.startswith("running for"):
+            return False, "Antigravity still reports this response as running"
+        if snapshot.get("generation_active"):
+            return False, "Antigravity still exposes a response stop control"
+        has_duration_marker = status.startswith("worked for")
+        if not has_duration_marker:
+            if not response.strip() or not snapshot.get("composer_available"):
+                return False, "Waiting for Antigravity's completed response marker"
+        try:
+            new_response_actions = (
+                int(snapshot.get("response_action_count", 0))
+                > int(baseline.get("response_action_count", 0))
+            )
+        except (TypeError, ValueError):
+            new_response_actions = False
+        completion_ui_signal = bool(
+            snapshot.get("response_actions_visible")
+            or new_response_actions
+            or snapshot.get("send_button_ready")
+        )
+        normalized_response = re.sub(r"\s+", " ", response or "").casefold()
+        progress = list(re.finditer(
+            r"\b(?P<current>\d+)\s*/\s*(?P<total>\d+)\s+steps?\b(?P<summary>[^.]{0,60})",
+            normalized_response,
+        ))
+        if progress:
+            latest_progress = progress[-1]
+            current = int(latest_progress.group("current"))
+            total = int(latest_progress.group("total"))
+            failure_match = re.search(r"\b(\d+)\s+failed\b", latest_progress.group("summary"))
+            failed_steps = int(failure_match.group(1)) if failure_match else 0
+            if failed_steps:
+                detail = (
+                    f"Antigravity finished with {failed_steps} failed plan step(s) "
+                    f"({current}/{total}); this workflow step is failed."
+                )
+                if (
+                    "blocked step" in normalized_response
+                    and "no space left on device" in normalized_response
+                ):
+                    detail += " The commit was blocked because C: has no free disk space."
+                return False, detail
+
+        # A response's own Copy/Like/Dislike controls or the enabled composer
+        # send control are rendered after Antigravity stops generating. The
+        # active Stop control is checked above; once absent, this live UI state
+        # is authoritative over stale progress prose and task counters.
+        if completion_ui_signal:
+            return True, "Antigravity response controls confirm completion"
+
+        if progress:
+            latest_progress = progress[-1]
+            current = int(latest_progress.group("current"))
+            total = int(latest_progress.group("total"))
+            if total > 0 and current < total:
+                return False, "Antigravity reports unfinished background work; waiting before the next step"
+
+        baseline_task_count = baseline.get("background_task_count")
+        current_task_count = snapshot.get("background_task_count")
+        if (
+            isinstance(baseline_task_count, int)
+            and isinstance(current_task_count, int)
+            and current_task_count > baseline_task_count
+        ):
+            return False, (
+                "Antigravity started background work for this step; "
+                f"waiting for the task count to return to {baseline_task_count}"
+            )
+
+        # An unchanged/decreased task counter is not proof that Antigravity's
+        # current response is complete. It can report a delegated scan as
+        # pending after the sidebar counter has already returned to baseline.
+        # Explicit pending language in this turn must therefore block advance
+        # independently of the counter; otherwise the next workflow prompt can
+        # interrupt the prior step.
+        if cls._antigravity_reports_pending_work(response):
+            return False, "Antigravity reports unfinished background work; waiting before the next step"
+        if not has_duration_marker:
+            return True, "Antigravity response present without a duration marker"
+        return True, "Antigravity response completed"
+
+    @staticmethod
+    def _antigravity_stability_text(response: str) -> str:
+        """Drop changing message-age labels before comparing completed replies."""
+        text = re.sub(r"\s+", " ", response or "").strip()
+        text = re.sub(
+            r"\b(?:just now|\d+\s*(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?:\s+ago)?|"
+            r"(?:a|an|few)\s+(?:seconds?|minutes?|hours?|days?)\s+ago)\b",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _antigravity_markerless_response_stability(
+        snapshot,
+        previous_response: str,
+        stable_count: int,
+        required_checks: int = 4,
+    ) -> Tuple[str, int, bool]:
+        """Require the reply body to stay unchanged, ignoring its live age label."""
+        response = EditorBridge._antigravity_stability_text(snapshot.get("response_text", ""))
+        status = (snapshot.get("status") or "").casefold()
+        if (
+            not response
+            or not snapshot.get("composer_available")
+            or snapshot.get("generation_active")
+            or status.startswith("running for")
+        ):
+            return response, 0, False
+
+        next_count = stable_count + 1 if response == previous_response else 1
+        return response, next_count, next_count >= required_checks
+
+    def _wait_for_antigravity_target(
+        self,
+        hwnd,
+        project_id: str,
+        *,
+        require_new_chat: bool,
+        previous_conversation_id: str = "",
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + 15.0
+        last_state = {}
+        last_error = ""
+        while time.monotonic() < deadline:
+            if self._cancel_wait.is_set():
+                raise RuntimeError("Workflow cancelled before the Antigravity prompt was sent.")
+            try:
+                state = self._antigravity_page_state(hwnd)
+                last_state = state
+                last_error = ""
+                expected_name = self._project_path.name.strip().casefold()
+                visible_project = (state.get("selected_project") or state.get("project_breadcrumb") or "").casefold()
+                route_matches = self._antigravity_state_matches_project(
+                    hwnd, state, project_id
+                )
+                project_matches = visible_project == expected_name
+                if not project_matches and not visible_project:
+                    project_matches = self._antigravity_project_matches(
+                        hwnd, self._project_path.name
+                    )
+                # Antigravity can regenerate its local project route while
+                # leaving the same project and conversation open. Recover only
+                # when the exact visible project name AND conversation ID match
+                # this workflow's already-verified chat. Fresh chats stay strict.
+                if (
+                    not route_matches
+                    and not require_new_chat
+                    and self._antigravity_same_verified_chat(
+                        state, self._project_path.name,
+                        self._antigravity_conversation_id,
+                    )
+                ):
+                    route_matches = True
+                page_ready = state.get("message_input") is not None
+                fresh_chat = self._antigravity_route_is_fresh(
+                    state, previous_conversation_id
+                )
+                conversation_matches = (
+                    require_new_chat
+                    or self._antigravity_expected_user_message_count is None
+                    or state.get("user_message_count", 0)
+                    == self._antigravity_expected_user_message_count
+                )
+                if route_matches and page_ready and project_matches and conversation_matches:
+                    if not require_new_chat or fresh_chat:
+                        return state
+            except Exception as exc:
+                # Electron's accessibility tree can be temporarily unavailable
+                # while a project page or fresh chat is opening. Retry the read
+                # until the normal deadline, but retain the reason for a useful
+                # fail-closed error if it never stabilizes.
+                last_error = f"{type(exc).__name__}: {exc}"
+            time.sleep(0.25)
+
+        detail = last_state.get("url", "")
+        if last_state:
+            detail = (
+                f"{detail or 'Antigravity page was readable'} "
+                f"[selected project: {last_state.get('selected_project') or last_state.get('project_breadcrumb') or 'not exposed'}; "
+                f"project route: {last_state.get('project_id') or 'not exposed'} "
+                f"(expected {project_id or 'not recorded'}); "
+                f"conversation: {last_state.get('conversation_id') or 'not exposed'} "
+                f"(expected {self._antigravity_conversation_id or 'not recorded'}); "
+                f"composer: {'ready' if last_state.get('message_input') is not None else 'missing'}; "
+                f"messages: {last_state.get('user_message_count', 'unknown')} "
+                f"(expected {self._antigravity_expected_user_message_count if self._antigravity_expected_user_message_count is not None else 'any'})]"
+            )
+        elif not detail and last_error:
+            detail = f"Antigravity accessibility read did not stabilize ({last_error})"
+        elif not detail:
+            detail = "Antigravity did not expose a readable project page"
+        if require_new_chat:
+            raise RuntimeError(
+                f"Antigravity did not open a fresh chat for '{self._project_path.name}' ({detail}). "
+                "No prompt was sent."
+            )
+        raise RuntimeError(
+            f"The active Antigravity chat no longer matches '{self._project_path.name}' ({detail}). "
+            "No prompt was sent."
+        )
+
+    def _open_antigravity_workflow_chat(self, hwnd) -> None:
+        """Open a fresh chat from the mapped project and verify its route before sending."""
+        document = self._antigravity_document(hwnd)
+        current = self._antigravity_page_state(hwnd)
+        expected_name = self._project_path.name.strip().casefold()
+        previous_conversation_id = current.get("conversation_id", "")
+        if (
+            current.get("is_home")
+            and current.get("selected_project", "").casefold() == expected_name
+            and current.get("project_id")
+        ):
+            project_id = current["project_id"]
+        else:
+            link, project_id = self._find_antigravity_project_link(document, self._project_path.name)
+            try:
+                link.Click(waitTime=0.1)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not open a new Antigravity chat for '{self._project_path.name}': {exc}"
+                ) from exc
+        state = self._wait_for_antigravity_target(
+            hwnd,
+            project_id,
+            require_new_chat=True,
+            previous_conversation_id=previous_conversation_id,
+        )
+        self._antigravity_project_id = project_id
+        self._antigravity_conversation_id = state.get("conversation_id", "")
+        self._antigravity_expected_user_message_count = state.get("user_message_count", 0)
+        self._antigravity_message_input = state.get("message_input")
+        self._antigravity_new_conversation_required = False
+        self._log(
+            f"Antigravity opened a fresh chat for '{self._project_path.name}' and verified the project route.",
+            "success",
+        )
+
+    def _ensure_antigravity_workflow_target(self, hwnd=None) -> int:
+        """Prepare a new project chat once, then reject project or conversation changes."""
+        if self._editor != "antigravity":
+            return hwnd or 0
+        with self._antigravity_target_lock:
+            hwnd = hwnd or self._find_editor_window()
+            if not hwnd:
+                if not self.launch_editor():
+                    raise RuntimeError(
+                        f"Could not open Antigravity for '{self._project_path.name}'. The prompt was not sent."
+                    )
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline and not self._cancel_wait.is_set():
+                    hwnd = self._find_editor_window()
+                    if hwnd:
+                        break
+                    time.sleep(0.4)
+            if not hwnd:
+                raise RuntimeError(
+                    f"Could not connect to the Antigravity project '{self._project_path.name}'. "
+                    "The prompt was not sent."
+                )
+
+            if self._antigravity_new_conversation_required:
+                self._open_antigravity_workflow_chat(hwnd)
+            else:
+                if not self._antigravity_project_id:
+                    state = self._antigravity_page_state(hwnd)
+                    self._antigravity_project_id = state.get("project_id", "")
+                if not self._antigravity_project_id:
+                    raise RuntimeError("The active Antigravity chat has no verifiable project route. No prompt was sent.")
+                state = self._wait_for_antigravity_target(
+                    hwnd, self._antigravity_project_id, require_new_chat=False
+                )
+                if self._antigravity_expected_user_message_count is None:
+                    self._antigravity_expected_user_message_count = state.get("user_message_count", 0)
+                conversation_id = state.get("conversation_id", "")
+                if self._antigravity_conversation_id and conversation_id != self._antigravity_conversation_id:
+                    raise RuntimeError("The active Antigravity conversation changed during the workflow. No prompt was sent.")
+                if conversation_id:
+                    self._antigravity_conversation_id = conversation_id
+                self._antigravity_message_input = state.get("message_input")
+            return hwnd
+
     # ═══════════════════════════════════════════════════
     # AUTO-INTERACT MODE
     # ═══════════════════════════════════════════════════
-    def _send_via_auto_interact(self, prompt: str) -> str:
-        """Focus editor, open chat panel, paste prompt, press Enter"""
-        import ctypes
-        from ctypes import wintypes
-
-        editor_config = self.EDITORS[self._editor]
-        user32 = ctypes.windll.user32
-
-        # Special case for Virtual / API Only editors
+    def _send_via_auto_interact(self, prompt: str, *, retrying_after_quota=False) -> str:
+        """Send through the selected editor; Google AI Studio is DOM-only."""
         if self._editor == "groq":
             return self._send_via_clipboard(prompt) + " (Groq Virtual Editor Mode)"
 
-        # Prefer the workflow's own DOM-connected AI Studio tab.
-        # ALWAYS try to connect Playwright when not already connected — even if a
-        # browser window exists. The existing window is likely plain Firefox which
-        # needs Playwright's launch_persistent_context to get DOM control.
-        if self._editor == "google_ai_studio" and get_playwright_manager:
+        if self._editor == "google_ai_studio":
+            if not get_playwright_manager:
+                message = "Google AI Studio requires the Playwright DOM engine, which is not available."
+                self._emit_status("error", message)
+                raise RuntimeError(message)
             try:
                 pw = get_playwright_manager(self.browser_session_id)
-                if not pw.ensure_page():
-                    # Get the workflow-specific URL (iPortfolio, etc.)
-                    browser_url = getattr(self, "detected_browser_url", None) or "https://aistudio.google.com/"
-                    self._emit_status("waiting", f"Connecting Playwright to AI Studio ({browser_url})...")
-                    self._log(f"Playwright not connected. Launching browser at: {browser_url}", "info")
-                    pw.launch_ai_studio_browser(browser_url)
-                if pw.is_connected():
-                    state = pw.get_chat_status()
-                    if state.get("is_ai_studio") and state.get("chat_ready"):
-                        self._emit_status("waiting", self._format_ai_studio_usage(state))
-                        return self._send_with_playwright(pw, prompt, state)
-                    if state.get("requires_login"):
-                        self._emit_status("warning", "Log into Google AI Studio in the managed browser; the workflow will resume after login.")
-                        return self._send_with_playwright(pw, prompt, state)
-                    if state.get("is_ai_studio"):
-                        detail = "Google AI Studio is open, but a chat screen is not ready. Open or start a chat before running this workflow."
-                        self._emit_status("error", detail)
-                        raise RuntimeError(detail)
-            except RuntimeError:
-                raise
-            except Exception as e:
-                logger.warning(f"Playwright AI Studio connection failed: {e}")
+                if not pw.is_connected():
+                    raise RuntimeError("Click Connect / Open Studio to connect the Studio tab, then try again.")
+                state = pw.get_chat_status()
+                self._verify_studio_target(pw, state)
+                if state.get("requires_login"):
+                    self._emit_status("waiting", "Sign in to Google AI Studio in the managed browser; the step will resume when the chat is ready.")
+                    return self._send_with_playwright(pw, prompt, state, retrying_after_quota=retrying_after_quota)
+                if not state.get("is_ai_studio"):
+                    raise RuntimeError(f"The connected tab is not Google AI Studio ({state.get('url') or 'unknown URL'}).")
+                if not state.get("chat_ready"):
+                    raise RuntimeError(
+                        "The configured AI Studio app opened, but its chat input is not ready. "
+                        "Open the app's Build chat screen and try again; no text was sent."
+                    )
+                self._emit_status("waiting", self._format_ai_studio_usage(state))
+                return self._send_with_playwright(pw, prompt, state, retrying_after_quota=retrying_after_quota)
+            except Exception as exc:
+                message = f"Google AI Studio DOM automation failed: {exc}"
+                self._emit_status("error", message)
+                self._log(message, "error")
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(message) from exc
 
+        if self._editor == "antigravity":
+            self._log(
+                f"Focusing Antigravity and verifying the '{self._project_path.name}' chat before this step.",
+                "info",
+            )
+
+        import ctypes
+        from ctypes import wintypes
+        editor_config = self.EDITORS[self._editor]
+        user32 = ctypes.windll.user32
 
         # 1. Find and focus the editor window
-        hwnd = self._find_editor_window()
+        hwnd = (
+            self._ensure_antigravity_workflow_target()
+            if self._editor == "antigravity"
+            else self._find_editor_window()
+        )
         if not hwnd:
             # Try to launch the editor
             launched = self.launch_editor()
             if launched:
-                time.sleep(5)  # wait for editor to start
-                hwnd = self._find_editor_window()
+                # A workflow may be mapped to a second Antigravity project while
+                # another workflow already owns the first window. Wait for the
+                # dedicated --new-window launch to appear before sending anything.
+                deadline = time.monotonic() + (20.0 if self._editor == "antigravity" else 5.0)
+                while time.monotonic() < deadline and not self._cancel_wait.is_set():
+                    hwnd = self._find_editor_window()
+                    if hwnd:
+                        break
+                    time.sleep(0.5)
             if not hwnd:
-                return self._send_via_clipboard(prompt)  # fallback
-
-        # If it's a web-based DOM editor like Google AI Studio, use specific DOM logic instead
-        if self._editor == "google_ai_studio":
-            if get_playwright_manager:
-                try:
-                    pw = get_playwright_manager(self.browser_session_id)
-                    if pw.ensure_page():
-                        state = pw.get_chat_status()
-                        if not state.get("is_ai_studio") or not state.get("chat_ready"):
-                            detail = f"Google AI Studio is connected, but no chat screen was detected ({state.get('url', 'unknown URL')}). Open a chat and retry."
-                            self._emit_status("error", detail)
-                            raise RuntimeError(detail)
-                        self._emit_status("waiting", self._format_ai_studio_usage(state))
-                        logger.info("Injecting prompt directly into the detected AI Studio chat via Playwright DOM...")
-                        return self._send_with_playwright(pw, prompt, state)
-                    else:
-                        msg = "⚠️ Playwright CDP is not connected. Falling back to browser UI Automation. Use Open AI Studio for DOM control."
-                        logger.warning(msg)
-                        self._log(msg, "warning")
-                        self._emit_status("warning", "Playwright CDP not found. Using UIA fallback.")
-                except Exception as e:
-                    if isinstance(e, RuntimeError):
-                        raise
-                    logger.warning(f"Playwright DOM prompt injection error: {e}. Falling back to Web UIA.")
-            return self._send_via_web_uia(prompt, hwnd)
+                if self._editor == "antigravity":
+                    raise RuntimeError(
+                        f"Could not find an Antigravity window for project '{self._project_path.name}'. "
+                        "The prompt was not sent; open this project folder in a separate Antigravity window and retry."
+                    )
+                raise RuntimeError(
+                    f"Could not find the {editor_config['display']} window; the prompt was not sent. "
+                    "Open the editor and its chat panel, then retry."
+                )
 
         # Bring window to front
         user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
         time.sleep(0.2)
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.5)
+        if int(user32.GetForegroundWindow() or 0) != int(hwnd):
+            raise RuntimeError(
+                f"Could not focus the {editor_config['display']} window; the prompt was not sent."
+            )
 
-        # Step A: Triple Esc reset (clear any open popups/menus/selections)
-        for _ in range(3):
-            self._press_key("escape")
-            time.sleep(0.1)
+        if self._editor == "antigravity":
+            self._focus_antigravity_message_input()
+        else:
+            # Step A: Clear transient menus and selections.
+            for _ in range(3):
+                self._press_key("escape")
+                time.sleep(0.1)
 
-        # Step B: Focus Editor Group 1 (ensure we aren't stuck in a sidebar/terminal/auxiliary view)
-        self._press_hotkey("ctrl+1")
-        time.sleep(0.4)
+            # Step B: Focus the editor group for IDEs with multiple work areas.
+            self._press_hotkey("ctrl+1")
+            time.sleep(0.4)
 
-        # Step C: Open/Focus chat panel with editor-specific hotkey
-        chat_command = editor_config.get("chat_command", "")
-        chat_hotkey = editor_config.get("chat_hotkey", "")
-        if chat_command:
-            palette_hotkey = editor_config.get("command_palette_hotkey", "ctrl+shift+p")
-            if palette_hotkey:
-                self._press_hotkey(palette_hotkey)
-                time.sleep(0.6)
-            self._clipboard_set(chat_command)
-            time.sleep(0.1)
-            self._press_hotkey("ctrl+v")
-            time.sleep(0.2)
-            self._press_key("enter")
-            time.sleep(1.0)
-        elif chat_hotkey:
-            self._press_hotkey(chat_hotkey)
-            time.sleep(1.2)  # wait for panel to open and take focus
+            # Step C: Open or focus the chat panel using the editor's shortcut.
+            chat_command = editor_config.get("chat_command", "")
+            chat_hotkey = editor_config.get("chat_hotkey", "")
+            if chat_command:
+                palette_hotkey = editor_config.get("command_palette_hotkey", "ctrl+shift+p")
+                if palette_hotkey:
+                    self._press_hotkey(palette_hotkey)
+                    time.sleep(0.6)
+                if not self._clipboard_set(chat_command):
+                    raise RuntimeError("Could not access the clipboard to open the editor chat.")
+                time.sleep(0.1)
+                self._press_hotkey("ctrl+v")
+                time.sleep(0.2)
+                self._press_key("enter")
+                time.sleep(1.0)
+            elif chat_hotkey:
+                self._press_hotkey(chat_hotkey)
+                time.sleep(1.2)  # wait for panel to open and take focus
+
+        if self._editor == "antigravity":
+            # Snapshot the transcript before submission so an older assistant
+            # reply or an idle composer cannot satisfy this step's wait.
+            self._antigravity_wait_baseline = self._antigravity_conversation_snapshot(hwnd)
 
         # 3. Copy prompt to clipboard
-        self._clipboard_set(prompt)
+        if not self._clipboard_set(prompt):
+            raise RuntimeError("Could not access the clipboard; the prompt was not sent.")
         time.sleep(0.2)
 
         # 4. Paste (Ctrl+V)
         self._press_hotkey("ctrl+v")
         time.sleep(0.5)
 
-        # 4b. Force React/Electron state update by typing a space and deleting it
-        self._press_key("space")
-        time.sleep(0.1)
-        self._press_key("backspace")
-        time.sleep(0.5)
+        if self._editor != "antigravity":
+            # Force state updates in editors whose paste path does not dispatch input.
+            self._press_key("space")
+            time.sleep(0.1)
+            self._press_key("backspace")
+            time.sleep(0.5)
 
         # 5. Press Enter to submit
         self._press_key("enter")
         time.sleep(0.3)
 
-        return f"✅ Prompt auto-typed into {editor_config['display']} ({len(prompt)} chars)"
+        return f"✅ Prompt submitted to {editor_config['display']} ({len(prompt)} chars)"
+
+    def _focus_antigravity_message_input(self) -> None:
+        """Focus the previously verified composer, retrying around Electron UIA COM blips."""
+        control = getattr(self, "_antigravity_message_input", None)
+        if control is None:
+            raise RuntimeError("Antigravity's verified message input is unavailable; the prompt was not sent.")
+
+        last_error = None
+        for attempt in range(2):
+            try:
+                control.SetFocus()
+                return
+            except Exception as exc:
+                last_error = exc
+                if attempt == 0:
+                    time.sleep(0.12)
+
+        # Electron may reject UIA SetFocus while refreshing accessibility
+        # events. Click the same verified input using its UIA bounds instead of
+        # failing the step or sending keystrokes to an unknown control.
+        try:
+            rect = control.BoundingRectangle
+            if rect and rect.width > 1 and rect.height > 1:
+                import pyautogui
+                pyautogui.click(rect.left + rect.width / 2, rect.top + rect.height / 2)
+                time.sleep(0.12)
+                return
+        except Exception as exc:
+            last_error = exc
+        raise RuntimeError(
+            f"Could not focus Antigravity's verified message input: {last_error}. The prompt was not sent."
+        ) from last_error
 
     def detect_browser_url(self, hwnd=None) -> Optional[str]:
         """Detect the active URL from the browser window using UIA or window properties."""
@@ -1094,7 +2074,16 @@ class EditorBridge:
         error_keywords = [
             "unexpected error",
             "quota exceeded",
+            "quota limit",
             "please try again later",
+            "reached your limit",
+            "limit for the day",
+            "daily usage limit",
+            "upgrade to continue your flow",
+            "task timed out",
+            "response timed out",
+            "response canceled",
+            "response cancelled",
             "finish what you were doing",
             "resource has been exhausted",
             "resourceexhausted",
@@ -1343,412 +2332,65 @@ class EditorBridge:
                     pass
 
     def rotate_google_ai_studio_model(self, hwnd=None) -> bool:
-        """
-        Rotates the active Google AI Studio model to another available model when quota is exceeded.
-        Opens Chat settings sidebar if closed, clicks Model selector dropdown,
-        cycles to an enabled model, and auto-clicks [Retry] if present.
-        """
-        if get_playwright_manager:
-            try:
-                pw = get_playwright_manager(self.browser_session_id)
-                if not pw.is_connected():
-                    pw.ensure_page()
-                if pw.is_connected():
-                    self._log("Rotating Google AI Studio model via Playwright DOM...", "info")
-                    if pw.rotate_model():
-                        self._ai_studio_quota_switch_count += 1
-                        try:
-                            self._ai_studio_current_model = pw.get_chat_status().get("model", "")
-                        except Exception:
-                            pass
-                        return True
-            except Exception as e:
-                logger.debug(f"Playwright rotate_model: {e}")
-
-        import ctypes
-        import time
-        import pyautogui
-        pyautogui.FAILSAFE = False
-        user32 = ctypes.windll.user32
-
-        if hwnd is None:
-            hwnd = self._find_editor_window()
-        if not hwnd:
-            logger.warning("rotate_google_ai_studio_model: Window handle not found")
+        """Switch to a verified lower model through the AI Studio DOM."""
+        if not get_playwright_manager:
+            self._emit_status("error", "Model switching requires the Playwright DOM engine.")
             return False
-
-        # 1. Bring window to front
-        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        time.sleep(0.2)
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.4)
-
-        self._emit_status("typing", "Rotating model: Opening Chat settings...")
-        logger.info("Attempting Google AI Studio model rotation...")
-
-        win_rect = self._get_window_rect(hwnd)
-        if win_rect:
-            w_left, w_top, w_right, w_bottom = win_rect
-            w_width = w_right - w_left
-            w_height = w_bottom - w_top
-        else:
-            w_left, w_top, w_width, w_height = 0, 0, 1200, 800
-
-        # 2. Check if Chat settings sidebar is open; if closed, open it
-        settings_open = False
         try:
-            import uiautomation as auto
-            window = auto.ControlFromHandle(hwnd)
-            if window and window.Exists(1, 0.2):
-                doc = window.DocumentControl(searchDepth=8)
-                if doc.Exists(0.5, 0.1):
-                    # Check for "Select model to use in Chat" label
-                    lbl = doc.TextControl(searchDepth=14, Name="Select model to use in Chat")
-                    if not lbl.Exists(0.2, 0.05):
-                        lbl = doc.Control(searchDepth=14, Name="Select model to use in Chat")
-                    if lbl.Exists(0.2, 0.05):
-                        settings_open = True
-                        logger.info("Chat settings panel is already open.")
-        except Exception as e:
-            logger.debug(f"UIA Chat settings check: {e}")
-
-        if not settings_open:
-            # Need to open Chat settings panel
-            opened = False
-            try:
-                import uiautomation as auto
-                window = auto.ControlFromHandle(hwnd)
-                if window and window.Exists(1, 0.2):
-                    doc = window.DocumentControl(searchDepth=8)
-                    if doc.Exists(0.5, 0.1):
-                        # Try finding Chat tab or Settings button
-                        for btn_name in ["Chat", "• Chat", "Chat settings", "Settings", "Tune", "Parameters"]:
-                            btn = doc.ButtonControl(searchDepth=14, Name=btn_name)
-                            if btn.Exists(0.2, 0.05):
-                                btn.Click(waitTime=0.2)
-                                opened = True
-                                logger.info(f"UIA clicked {btn_name} to open Chat settings")
-                                break
-                        # If not, look for button next to Publish
-                        if not opened:
-                            pub_btn = doc.ButtonControl(searchDepth=14, Name="Publish")
-                            if pub_btn.Exists(0.2, 0.05):
-                                p_rect = pub_btn.BoundingRectangle
-                                if p_rect:
-                                    settings_btn_x = p_rect.right + 25
-                                    settings_btn_y = p_rect.top + p_rect.height // 2
-                                    pyautogui.click(settings_btn_x, settings_btn_y)
-                                    opened = True
-                                    logger.info(f"Clicked Settings button next to Publish at ({settings_btn_x}, {settings_btn_y})")
-            except Exception as e:
-                logger.debug(f"UIA open settings search: {e}")
-
-            if not opened:
-                # OCR fallback to open settings / chat tab
-                opened = bool(self.find_and_click_ocr_target(["chat", "settings"], region_filter=(0.55, 0.98, 0.04, 0.20), hwnd=hwnd))
-
-            if not opened and win_rect:
-                # Geometry fallback for settings icon next to Publish
-                pyautogui.click(w_left + int(w_width * 0.965), w_top + int(w_height * 0.105))
-                opened = True
-
-            time.sleep(0.7)
-
-        # 3. Locate and click the Model dropdown selector
-        model_dropdown_clicked = False
-        try:
-            import uiautomation as auto
-            window = auto.ControlFromHandle(hwnd)
-            if window and window.Exists(1, 0.2):
-                doc = window.DocumentControl(searchDepth=8)
-                if doc.Exists(0.5, 0.1):
-                    # Method A: Directly click beneath "Select model to use in Chat" label
-                    lbl = doc.TextControl(searchDepth=14, Name="Select model to use in Chat")
-                    if not lbl.Exists(0.2, 0.05):
-                        lbl = doc.Control(searchDepth=14, Name="Select model to use in Chat")
-                    if lbl.Exists(0.2, 0.05):
-                        l_rect = lbl.BoundingRectangle
-                        if l_rect and l_rect.width > 0:
-                            drop_x = l_rect.left + 60
-                            drop_y = l_rect.bottom + 25
-                            pyautogui.click(drop_x, drop_y)
-                            model_dropdown_clicked = True
-                            logger.info(f"Clicked Model dropdown below label at ({drop_x}, {drop_y})")
-                    
-                    # Method B: Search controls in right pane with model keywords
-                    if not model_dropdown_clicked:
-                        doc_rect = doc.BoundingRectangle
-                        chat_right = doc_rect.left + int(doc_rect.width * 0.45) if doc_rect else 0
-                        def find_model_btn(ctrl, depth=0):
-                            nonlocal model_dropdown_clicked
-                            if model_dropdown_clicked or depth > 12:
-                                return
-                            try:
-                                name = ctrl.Name or ""
-                                rect = ctrl.BoundingRectangle
-                                if rect and rect.left > chat_right and rect.top < (doc_rect.top + int(doc_rect.height * 0.40) if doc_rect else 400):
-                                    if any(k in name.lower() for k in ["gemini", "flash", "pro", "select model"]):
-                                        ctrl.Click(waitTime=0.2)
-                                        model_dropdown_clicked = True
-                                        logger.info(f"UIA clicked Model dropdown control: '{name}'")
-                                        return
-                                for child in ctrl.GetChildren():
-                                    find_model_btn(child, depth + 1)
-                            except Exception:
-                                pass
-                        find_model_btn(doc)
-        except Exception as e:
-            logger.debug(f"UIA Model dropdown search: {e}")
-
-        if not model_dropdown_clicked:
-            # Method C: OCR fallback
-            ocr_pos = self.find_and_click_ocr_target(
-                ["select model", "model", "flash", "gemini"],
-                region_filter=(0.60, 0.98, 0.12, 0.35),
-                hwnd=hwnd,
-                click=True
-            )
-            if ocr_pos:
-                model_dropdown_clicked = True
-
-        if not model_dropdown_clicked and win_rect:
-            # Method D: Geometric position in the right sidebar (~75% X, ~25.5% Y)
-            drop_x = w_left + int(w_width * 0.75)
-            drop_y = w_top + int(w_height * 0.255)
-            pyautogui.click(drop_x, drop_y)
-            model_dropdown_clicked = True
-            logger.info(f"Clicked geometric Model dropdown at ({drop_x}, {drop_y})")
-
-        time.sleep(0.5)
-
-        # 4. Cycle to another available model
-        self._model_rotation_count = getattr(self, "_model_rotation_count", 0) + 1
-        model_selected = False
-
-        # Try selecting from UIA dropdown options if open (in ascending preference order)
-        try:
-            import uiautomation as auto
-            root = auto.GetRootControl()
-            # Order: Google Pro -> Gemini 3.8 -> Gemini 3.7 -> Gemini 3.1 -> 2.5 -> 2.0 -> etc.
-            available_targets = [
-                "Gemini 3.1 Pro", "Gemini 3 Pro", "Gemini 2.5 Pro", "Gemini 1.5 Pro", "Gemini Pro",
-                "Gemini 3.8 Flash", "Gemini 3.8",
-                "Gemini 3.7 Flash", "Gemini 3.7",
-                "Gemini 3.1 Flash", "Gemini 3.1 Flash Lite", "Gemini 3 Flash",
-                "Gemini 2.5 Flash", "Gemini 2.0 Flash", "Gemini Flash Lite", "Gemini 1.5 Flash",
-            ]
-            # Offset targets based on rotation count so we cycle through them in order
-            rotation_offset = (self._model_rotation_count - 1) % len(available_targets)
-            ordered_targets = available_targets[rotation_offset:] + available_targets[:rotation_offset]
-            for target_name in ordered_targets:
-                opt = root.Control(searchDepth=10, Name=target_name)
-                if opt.Exists(0.2, 0.05):
-                    opt.Click(waitTime=0.2)
-                    model_selected = True
-                    logger.info(f"UIA selected preferred model: {target_name}")
-                    break
-        except Exception:
-            pass
-
-        if not model_selected:
-            # Deterministic keyboard cycling:
-            # Press Home to jump to top of list
-            self._press_key("home")
-            time.sleep(0.15)
-            # Move to another option in the visible model menu.
-            steps = (self._model_rotation_count % 4) + 1
-            for _ in range(steps):
-                self._press_key("down")
-                time.sleep(0.12)
-            # Select model
-            self._press_key("enter")
-            time.sleep(0.3)
-
-        # Dismiss any leftover menu popup
-        self._press_key("escape")
-        time.sleep(0.3)
-
-        self._log(f"Switched Google AI Studio to another available model (rotation #{self._model_rotation_count})", "success")
-        self._ai_studio_quota_switch_count += 1
-        self._ai_studio_current_model = f"rotation #{self._model_rotation_count}"
-        self._emit_status("typing", f"Model rotated (#{self._model_rotation_count}). Ready to send prompt.")
-
-        # 5. Check if [Retry] button is present in the chat pane and click it
-        retry_clicked = False
-        try:
-            import uiautomation as auto
-            window = auto.ControlFromHandle(hwnd)
-            if window and window.Exists(1, 0.2):
-                doc = window.DocumentControl(searchDepth=8)
-                if doc.Exists(0.5, 0.1):
-                    retry_btn = doc.ButtonControl(searchDepth=14, Name="Retry")
-                    if retry_btn.Exists(0.4, 0.1):
-                        retry_btn.Click(waitTime=0.2)
-                        retry_clicked = True
-                        logger.info("Clicked [Retry] button on Quota Exceeded banner after rotating model!")
-                        self._log("Clicked [Retry] button in Google AI Studio to rerun with new model", "info")
-        except Exception as e:
-            logger.debug(f"UIA Retry search: {e}")
-
-        if not retry_clicked:
-            retry_clicked = bool(self.find_and_click_ocr_target(["retry"], region_filter=(0.10, 0.45, 0.40, 0.85), hwnd=hwnd))
-            if retry_clicked:
-                self._log("Clicked [Retry] button via OCR to rerun with new model", "info")
-
-        return True
+            pw = get_playwright_manager(self.browser_session_id)
+            if not pw.is_connected():
+                raise RuntimeError("Click Connect / Open Studio before switching models.")
+            state = pw.get_chat_status()
+            self._verify_studio_target(pw, state)
+            if not state.get("is_ai_studio") or not state.get("chat_ready"):
+                raise RuntimeError("Model switching requires a connected AI Studio Build chat screen.")
+            before = state.get("model") or "unknown model"
+            self._emit_status("typing", f"Quota detected on {before}; looking for a lower enabled Gemini model.")
+            if not pw.rotate_model():
+                self._emit_status("error", f"No lower model could be verified after {before}; the prompt was not resent.")
+                return False
+            state = pw.get_chat_status()
+            after = state.get("last_model") or state.get("model") or "lower Gemini model"
+            self._ai_studio_quota_switch_count += 1
+            self._ai_studio_current_model = after
+            self._emit_status("waiting", f"Switched from {before} to {after}.")
+            return True
+        except Exception as exc:
+            message = f"Could not switch the AI Studio model: {exc}"
+            self._emit_status("error", message)
+            logger.exception(message)
+            return False
 
     def republish_and_test_ai_studio(self, hwnd=None) -> bool:
-        """
-        Publishes/Republishes the Google AI Studio app and leaves the browser on AI Studio.
-        """
-        if get_playwright_manager:
-            try:
-                pw = get_playwright_manager(self.browser_session_id)
-                if not pw.is_connected():
-                    pw.ensure_page()
-                if pw.is_connected():
-                    state = pw.get_chat_status()
-                    if not state.get("is_ai_studio") or not state.get("chat_ready"):
-                        self._emit_status("error", "Republish requires an open Google AI Studio chat screen.")
-                        return False
-                    self._emit_status("waiting", "Publishing or republishing from the AI Studio publish panel...")
-                    success = pw.republish_and_test()
-                    if success:
-                        self._emit_status("done", "✅ AI Studio publish/republish completed. The publish panel remains open.")
-                    else:
-                        self._emit_status("error", "AI Studio publish/republish did not confirm a completed deployment.")
-                    return success
-            except Exception as e:
-                logger.warning(f"Playwright publish action failed, attempting UIA fallback: {e}")
-
-        import ctypes
-        import time
-        import pyautogui
-        user32 = ctypes.windll.user32
-
-        if hwnd is None:
-            hwnd = self._find_editor_window()
-        if not hwnd:
-            logger.warning("Google AI Studio window not found for republish")
+        """Publish or republish through exact AI Studio DOM controls only."""
+        if not get_playwright_manager:
+            message = "Publishing from Google AI Studio requires the Playwright DOM engine."
+            self._emit_status("error", message)
+            self._log(message, "error")
             return False
-
-        # 1. Bring window to front
-        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        time.sleep(0.2)
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.5)
-
-        self._emit_status("waiting", "🚀 Initiating project publication in Google AI Studio...")
-        self._log("Initiating project publication in Google AI Studio...", "info")
-
-        def click_named_control(name):
-            try:
-                import uiautomation as auto
-                window = auto.ControlFromHandle(hwnd)
-                if not window or not window.Exists(0.5, 0.1):
-                    return False
-                doc = window.DocumentControl(searchDepth=8)
-                if not doc.Exists(0.5, 0.1):
-                    return False
-                for factory in (doc.ButtonControl, doc.HyperlinkControl):
-                    control = factory(searchDepth=16, Name=name)
-                    if control.Exists(0.2, 0.1):
-                        control.Click(waitTime=0.2)
-                        logger.info(f"UIA clicked publish flow control: {name}")
-                        return True
-            except Exception as e:
-                logger.debug(f"UIA publish control '{name}': {e}")
-            return False
-
-        def control_exists(name):
-            try:
-                import uiautomation as auto
-                window = auto.ControlFromHandle(hwnd)
-                if not window or not window.Exists(0.3, 0.1):
-                    return False
-                doc = window.DocumentControl(searchDepth=8)
-                if not doc.Exists(0.3, 0.1):
-                    return False
-                return any(factory(searchDepth=16, Name=name).Exists(0.1, 0.05)
-                           for factory in (doc.ButtonControl, doc.HyperlinkControl, doc.TextControl))
-            except Exception:
-                return False
-
-        def click_ocr(names):
-            return bool(self.find_and_click_ocr_target(
-                names, region_filter=(0.62, 0.99, 0.12, 0.78), hwnd=hwnd
-            ))
-
-        def api_usage_step_visible():
-            return control_exists("Control Gemini API usage") or bool(
-                self.find_and_click_ocr_target(
-                    ["Control Gemini API usage"],
-                    region_filter=(0.62, 0.99, 0.10, 0.40),
-                    hwnd=hwnd,
-                    click=False,
-                )
-            )
-
-        # Try the actual sidebar action first. Clicking the toolbar Publish tab while
-        # its panel is already open can close it and leave the action untouched.
-        action_started = click_named_control("Republish") or click_ocr(["republish"])
-        if not action_started:
-            action_started = click_named_control("Publish your app") or click_ocr(["publish your app"])
-        if not action_started and api_usage_step_visible():
-            action_started = click_named_control("Continue") or click_ocr(["continue"])
-
-        if not action_started:
-            # Open the panel only when no panel action or wizard control was found.
-            header_clicked = click_named_control("Publish")
-            if not header_clicked:
-                header_clicked = click_ocr(["publish"])
-            if header_clicked:
-                time.sleep(1.0)
-                action_started = (
-                    click_named_control("Republish")
-                    or click_ocr(["republish"])
-                    or click_named_control("Publish your app")
-                    or click_ocr(["publish your app"])
-                    or (api_usage_step_visible() and
-                        (click_named_control("Continue") or click_ocr(["continue"])))
-                )
-
-        if not action_started:
-            self._emit_status("error", "Could not find Republish, Continue, or Publish your app in the AI Studio publish panel.")
-            return False
-
-        # AI Studio may insert the API usage step before its Final touches screen.
-        for _ in range(3):
-            if api_usage_step_visible() and (click_named_control("Continue") or click_ocr(["continue"])):
-                time.sleep(0.8)
-                continue
-            if click_named_control("Publish your app") or click_ocr(["publish your app"]):
-                action_started = True
-                time.sleep(0.8)
-                continue
-            break
-
-        self._emit_status("waiting", "🚀 Publish/republish submitted. Waiting for deployment to finish...")
-        self._log("Publish/republish submitted. Waiting for deployment status...", "info")
-
-        stable_ready = 0
-        for wait_attempt in range(90):
-            in_progress = any(control_exists(label) for label in ("In progress", "Building", "Deploying", "Publishing"))
-            republish_ready = control_exists("Republish")
-            if republish_ready and not in_progress and wait_attempt >= 4:
-                stable_ready += 1
-                if stable_ready >= 2:
-                    msg = "AI Studio app publish/republish completed; left on the publish panel."
-                    self._emit_status("done", f"✅ {msg}")
-                    self._log(msg, "success")
-                    return True
+        try:
+            pw = get_playwright_manager(self.browser_session_id)
+            if not pw.is_connected():
+                raise RuntimeError("Click Connect / Open Studio before publishing.")
+            state = pw.get_chat_status()
+            self._verify_studio_target(pw, state)
+            if not state.get("is_ai_studio") or not state.get("chat_ready"):
+                raise RuntimeError("Publishing requires the configured Google AI Studio app's Build chat screen.")
+            self._emit_status("waiting", "Publish flow: opening the exact Republish or Publish control.")
+            success = pw.republish_and_test(status_callback=self._emit_status)
+            if success:
+                self._emit_status("done", "AI Studio publish/republish completed; the publish panel remains open.")
+                self._log("AI Studio publish/republish completed.", "success")
             else:
-                stable_ready = 0
-            time.sleep(1.0)
-
-        self._emit_status("error", "AI Studio did not confirm that the deployment finished.")
-        self._log("Publish/republish was not confirmed before the timeout.", "error")
-        return False
+                self._emit_status("error", "AI Studio did not confirm the publish/republish result.")
+                self._log("AI Studio publish/republish was not confirmed.", "error")
+            return success
+        except Exception as exc:
+            message = f"Google AI Studio publish/republish failed: {exc}"
+            self._emit_status("error", message)
+            self._log(message, "error")
+            logger.exception(message)
+            return False
 
     def _send_via_web_uia(self, prompt: str, hwnd=None) -> str:
         """
@@ -2081,22 +2723,24 @@ class EditorBridge:
 
             title_matches = []
 
+            def window_title(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return ""
+                buff = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buff, length + 1)
+                return buff.value
+
             def enum_callback(hwnd, lparam):
                 if user32.IsWindowVisible(hwnd):
-                    length = user32.GetWindowTextLengthW(hwnd)
-                    if length > 0:
-                        buff = ctypes.create_unicode_buffer(length + 1)
-                        user32.GetWindowTextW(hwnd, buff, length + 1)
-                        title = buff.value
-                        for term in search_terms:
-                            if term.lower() in title.lower():
-                                title_matches.append(int(hwnd))
-                                break
+                    title = window_title(hwnd)
+                    if any(term.lower() in title.lower() for term in search_terms):
+                        title_matches.append((int(hwnd), title))
                 return True
 
             user32.EnumWindows(EnumWindowsProc(enum_callback), 0)
-            candidates = title_matches
-            if not candidates:
+            candidate_windows = title_matches
+            if not candidate_windows:
                 pids = set(self._get_editor_pids())
                 if not pids:
                     return None
@@ -2106,26 +2750,97 @@ class EditorBridge:
                         pid = wintypes.DWORD()
                         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                         if pid.value in pids:
-                            candidates.append(int(hwnd))
+                            candidate_windows.append((int(hwnd), window_title(hwnd)))
                     return True
 
                 user32.EnumWindows(EnumWindowsProc(enum_pid_callback), 0)
 
-            if not candidates:
+            if not candidate_windows:
                 return None
             session = self.browser_session_id
+            target_path = str(self._project_path.resolve())
+            target_key = os.path.normcase(target_path)
             with self._window_assignment_lock:
+                used = set()
+                for owner, assigned_hwnd in list(self._window_assignments.items()):
+                    if not user32.IsWindowVisible(assigned_hwnd):
+                        self._window_assignments.pop(owner, None)
+                        self._window_assignment_paths.pop(owner, None)
+                    elif owner != session:
+                        used.add(assigned_hwnd)
                 previous = self._window_assignments.get(session)
-                used = {hwnd for owner, hwnd in self._window_assignments.items() if owner != session}
-                if previous in candidates and previous not in used and user32.IsWindowVisible(previous):
-                    return previous
-                selected = next((hwnd for hwnd in candidates if hwnd not in used), candidates[0])
+                previous_path = self._window_assignment_paths.get(session)
+                if previous_path and os.path.normcase(previous_path) != target_key:
+                    self._window_assignments.pop(session, None)
+                    self._window_assignment_paths.pop(session, None)
+                    previous = None
+                if (previous in [hwnd for hwnd, _title in candidate_windows]
+                        and user32.IsWindowVisible(previous)):
+                    if (
+                        self._editor != "antigravity"
+                        or self._antigravity_project_matches(previous, self._project_path.name)
+                    ):
+                        return previous
+                    self._window_assignments.pop(session, None)
+                    self._window_assignment_paths.pop(session, None)
+                    previous = None
+
+                if self._editor == "antigravity":
+                    all_candidates = candidate_windows
+                    candidate_windows, _ = self._select_antigravity_windows(
+                        candidate_windows, target_path, used
+                    )
+                    candidate_windows = [
+                        (hwnd, title) for hwnd, title in candidate_windows
+                        if hwnd not in used
+                    ]
+                    if not candidate_windows:
+                        candidate_windows = [
+                            (hwnd, title) for hwnd, title in all_candidates
+                            if hwnd not in used
+                            and self._antigravity_project_matches(hwnd, self._project_path.name)
+                        ]
+                    if not candidate_windows:
+                        return None
+
+                candidates = [hwnd for hwnd, _title in candidate_windows]
+                selected = next((hwnd for hwnd in candidates if hwnd not in used), None)
+                if selected is None:
+                    # Never send into another workflow's Antigravity window just
+                    # because it is the only matching process currently open.
+                    return None
                 self._window_assignments[session] = selected
-                return selected
+                self._window_assignment_paths[session] = target_key
+            return selected
 
         except Exception as e:
             logger.debug(f"Could not find editor window: {e}")
             return None
+
+    @staticmethod
+    def _window_title_matches_project(title: str, project_path: str | Path) -> bool:
+        """Match the selected folder as a complete title token, avoiding prefix collisions."""
+        project_name = Path(project_path).name.strip()
+        if not project_name:
+            return False
+        pattern = rf"(?<![\w]){re.escape(project_name)}(?![\w])"
+        return bool(re.search(pattern, str(title or ""), re.IGNORECASE))
+
+    @classmethod
+    def _select_antigravity_windows(
+        cls,
+        candidate_windows: List[tuple[int, str]],
+        project_path: str | Path,
+        used_hwnds: set[int],
+    ) -> tuple[List[tuple[int, str]], bool]:
+        """Select only windows whose title identifies the requested project."""
+        exact = [
+            (hwnd, title) for hwnd, title in candidate_windows
+            if cls._window_title_matches_project(title, project_path)
+        ]
+        if exact:
+            return exact, False
+        return [], False
 
     def _interaction_lock(self, hwnd=None):
         key = ("hwnd", int(hwnd)) if hwnd else ("editor", self._editor)
@@ -2196,6 +2911,106 @@ class EditorBridge:
         except Exception:
             return []
 
+    def _wait_for_antigravity_completion(self, hwnd, start_time: float) -> str:
+        """Wait for the already-submitted Antigravity turn across transient UIA/COM errors."""
+        last_markerless_response = ""
+        markerless_response_stable_count = 0
+        poll_interval = max(0.1, float(getattr(self, "_poll_interval", 1.0)))
+        transient_read_errors = 0
+
+        while True:
+            if self._cancel_wait.is_set():
+                return "cancelled"
+            elapsed = time.time() - start_time
+            if elapsed >= self._completion_timeout:
+                return "timeout"
+
+            try:
+                generating = self.visual_detector.is_generating(hwnd) if hwnd else False
+                visual_state = getattr(self.visual_detector, "_last_state", "unknown")
+                snapshot = self._antigravity_conversation_snapshot(hwnd) if hwnd else None
+                if snapshot is not None and generating:
+                    snapshot["generation_active"] = True
+
+                can_advance, detail = self._antigravity_completion_gate(
+                    self._antigravity_wait_baseline, snapshot
+                )
+                if snapshot is None:
+                    transient_read_errors += 1
+                    detail = "Antigravity's accessibility tree is temporarily unavailable; retrying the completion check"
+                else:
+                    transient_read_errors = 0
+
+                if detail == "Antigravity cancelled this step":
+                    return "error: Antigravity cancelled this step; it remains pending and the next step was not sent."
+                if detail.startswith("Antigravity finished with "):
+                    return f"error: {detail} The next workflow step was not sent."
+
+                if can_advance and snapshot:
+                    try:
+                        self._antigravity_expected_user_message_count = int(snapshot.get("user_count", 0))
+                    except (TypeError, ValueError):
+                        pass
+                    try:
+                        chat_state = self._antigravity_page_state(hwnd) if hwnd else {}
+                        if chat_state.get("conversation_id"):
+                            self._antigravity_conversation_id = chat_state["conversation_id"]
+                    except Exception as exc:
+                        logger.debug("Transient Antigravity chat identity read failed: %s", exc)
+
+                if detail == "Antigravity response present without a duration marker":
+                    (
+                        last_markerless_response,
+                        markerless_response_stable_count,
+                        markerless_is_stable,
+                    ) = self._antigravity_markerless_response_stability(
+                        snapshot,
+                        last_markerless_response,
+                        markerless_response_stable_count,
+                    )
+                    can_advance = markerless_is_stable
+                    if not markerless_is_stable:
+                        detail = (
+                            "Waiting for Antigravity response text to stabilize "
+                            f"({markerless_response_stable_count}/4)"
+                        )
+                else:
+                    last_markerless_response = ""
+                    markerless_response_stable_count = 0
+
+                if can_advance:
+                    logger.info("Antigravity completion confirmed from the current response and ready composer")
+                    return "done"
+
+                if generating or visual_state == "generating":
+                    detail = f"🔴 Antigravity is generating · {detail}"
+                elif transient_read_errors:
+                    detail = f"Antigravity UI read retry {transient_read_errors} · {detail}"
+                else:
+                    detail = f"Antigravity · {detail}"
+                self._emit_status(
+                    "waiting",
+                    f"{detail} ({int(elapsed)}s). The submitted prompt will not be resent.",
+                )
+            except Exception as exc:
+                # Electron/UIA may transiently throw COM subscriber errors
+                # even after prompt submission. Preserve this turn and retry
+                # observation only; never type or submit again from this loop.
+                transient_read_errors += 1
+                logger.warning(
+                    "Transient Antigravity completion-state read failed (retry %s): %s",
+                    transient_read_errors,
+                    exc,
+                )
+                self._emit_status(
+                    "waiting",
+                    "Antigravity temporarily rejected a UI state read; retrying completion detection. "
+                    "The prompt is already submitted and will not be resent.",
+                )
+
+            if self._cancel_wait.wait(timeout=poll_interval):
+                return "cancelled"
+
     def _wait_for_completion(self) -> str:
         """Wait for the AI conversation to finish.
         Returns: 'done', 'timeout', or 'cancelled'
@@ -2216,6 +3031,13 @@ class EditorBridge:
         if self._editor == "google_ai_studio":
             return self._wait_for_google_ai_studio_completion(hwnd)
 
+        # Antigravity's Electron accessibility provider can throw transient
+        # COM subscriber errors while rebuilding its tree. Keep polling the
+        # already-submitted turn instead of failing the step after one missed
+        # read; this path never resends the prompt.
+        if self._editor == "antigravity":
+            return self._wait_for_antigravity_completion(hwnd, start_time)
+
         # Wait a moment for the AI to start processing
         time.sleep(3.0)
 
@@ -2224,6 +3046,8 @@ class EditorBridge:
         required_stable = 3  # must be stable for 3 x poll_interval
         last_title = ""
         was_thinking = False
+        last_markerless_response = ""
+        markerless_response_stable_count = 0
 
         while True:
             elapsed = time.time() - start_time
@@ -2247,10 +3071,15 @@ class EditorBridge:
             # --- Detection Logic ---
             
             detail_parts = []
+            is_thinking = False
             
             # Use strict visual detection if we are using antigravity
             if self._editor == "antigravity":
-                is_generating_visually = self.visual_detector.is_generating(hwnd)
+                try:
+                    is_generating_visually = self.visual_detector.is_generating(hwnd)
+                except Exception as exc:
+                    logger.debug("Antigravity stop-control image check failed: %s", exc)
+                    is_generating_visually = False
                 if is_generating_visually:
                     detail_parts.append("🔴 Image: Generating")
                     is_thinking = True
@@ -2271,18 +3100,82 @@ class EditorBridge:
                     else:
                         detail_parts.append("Image Check Failed")
 
+                # Read the current turn after checking the red Stop control.
+                # Electron may briefly reject an accessibility COM call while
+                # it rebuilds the tree; that is a missed poll, not a failed
+                # workflow step.
+                try:
+                    snapshot = self._antigravity_conversation_snapshot(hwnd) if hwnd else None
+                except Exception as exc:
+                    logger.debug("Transient Antigravity completion read failed: %s", exc)
+                    snapshot = None
+                if snapshot is not None and is_generating_visually:
+                    snapshot["generation_active"] = True
+                can_advance, gate_detail = self._antigravity_completion_gate(
+                    self._antigravity_wait_baseline, snapshot
+                )
+                if can_advance and snapshot:
+                    try:
+                        self._antigravity_expected_user_message_count = int(
+                            snapshot.get("user_count", 0)
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                    if hwnd:
+                        try:
+                            chat_state = self._antigravity_page_state(hwnd)
+                            if chat_state.get("conversation_id"):
+                                self._antigravity_conversation_id = chat_state["conversation_id"]
+                        except Exception as exc:
+                            logger.debug("Could not refresh Antigravity chat identity: %s", exc)
+                if gate_detail == "Antigravity cancelled this step":
+                    return "error: Antigravity cancelled this step; it remains pending and the next step was not sent."
+                if gate_detail.startswith("Antigravity finished with "):
+                    return f"error: {gate_detail} The next workflow step was not sent."
+                if can_advance and gate_detail in (
+                    "Antigravity response controls confirm completion",
+                    "Antigravity response completed",
+                ):
+                    logger.info("Antigravity completion confirmed by current-turn UI controls/status")
+                    return "done"
+                if gate_detail == "Antigravity response present without a duration marker":
+                    (
+                        last_markerless_response,
+                        markerless_response_stable_count,
+                        markerless_is_stable,
+                    ) = self._antigravity_markerless_response_stability(
+                        snapshot,
+                        last_markerless_response,
+                        markerless_response_stable_count,
+                    )
+                    can_advance = markerless_is_stable
+                    if not markerless_is_stable:
+                        gate_detail = (
+                            "Waiting for Antigravity response text to stabilize "
+                            f"({markerless_response_stable_count}/4)"
+                        )
+                else:
+                    last_markerless_response = ""
+                    markerless_response_stable_count = 0
+                if not can_advance:
+                    is_thinking = True
+                    was_thinking = True
+                    stable_count = 0
+                    detail_parts.append(gate_detail)
+
             current_title = ""
             if hwnd:
                 current_title = self._get_window_title(hwnd)
 
             # Check if title shows thinking/generating (Fallback/Augment)
             if self._editor != "antigravity" or self.visual_detector._last_state == "unknown":
-                is_thinking = False
+                title_is_thinking = False
                 for kw in thinking_keywords:
                     if kw.lower() in current_title.lower():
-                        is_thinking = True
+                        title_is_thinking = True
                         was_thinking = True
                         break
+                is_thinking = is_thinking or title_is_thinking
 
             # Check process CPU usage (Fallback/Augment)
             cpu_busy = False
@@ -2298,7 +3191,7 @@ class EditorBridge:
                 new_errors = [e for e in web_errors if e not in pre_errors]
                 if new_errors:
                     err_msg = " | ".join(new_errors)
-                    is_quota = any(k in err_msg.lower() for k in ["quota", "exhausted", "rate limit", "overloaded", "resource has been exhausted", "try again later"])
+                    is_quota = is_google_ai_studio_quota_error(err_msg)
                     if is_quota and getattr(self, "auto_rotate_model", True):
                         self._emit_status("typing", "Quota exceeded. Switching to another available model...")
                         logger.warning(f"Quota error detected: {err_msg}. Triggering model rotation...")
@@ -2687,147 +3580,38 @@ class EditorBridge:
         return False
 
     def _wait_for_google_ai_studio_completion(self, hwnd=None) -> str:
-        """
-        Specialized completion tracker for Google AI Studio.
-        
-        Guarantees:
-        1. Keeps waiting ('adds delay') as long as the AI conversation is running.
-        2. Detects true completion or pre-ended conversations immediately without wasting time.
-        3. Automatically detects quota errors and selects another available model.
-        """
-        if get_playwright_manager:
-            try:
-                pw = get_playwright_manager(self.browser_session_id)
-                if pw.is_connected():
-                    logger.info("Waiting for Google AI Studio completion directly via Playwright DOM...")
-                    return pw.wait_for_completion(
-                        timeout_s=max(getattr(self, "_completion_timeout", 300), 900),
-                        status_callback=self._emit_status,
-                        cancel_event=self._cancel_wait,
-                        auto_rotate=getattr(self, "auto_rotate_model", True),
-                    )
-            except Exception as e:
-                logger.warning(f"Playwright completion wait failed: {e}. Falling back to visual/UIA tracker.")
-
-        start_time = time.time()
-        was_generating = False
-        initial_grace_period = 10.0  # Give AI Studio 10s to start generating before checking idle
-        timeout_limit = max(getattr(self, "_completion_timeout", 300), 900)
-        poll_interval = getattr(self, "_poll_interval", 1.5)
-        stable_idle_count = 0
-
-
-        self._emit_status("waiting", "🔵 AI processing: Monitoring generation status...")
-        logger.info("Starting Google AI Studio smart completion monitoring...")
-
-        time.sleep(1.5)
-        last_ocr_time = time.time()
-
-        while True:
-            elapsed = time.time() - start_time
-
-            # 1. User cancellation
-            if self._cancel_wait.is_set():
-                logger.info("Google AI Studio wait cancelled by user")
-                return "cancelled"
-
-            # 2. Timeout check (generous 15m limit, extended while active)
-            if elapsed >= timeout_limit:
-                logger.warning(f"Google AI Studio wait timed out after {timeout_limit}s")
-                return "timeout"
-
-            # 3. Error detection & Auto-rotation (throttled OCR every 8s to prevent CPU freeze)
-            should_ocr = (time.time() - last_ocr_time >= 8.0)
-            web_errors = self.detect_google_ai_studio_errors(hwnd, allow_ocr=should_ocr)
-            pre_errors = getattr(self, "_pre_prompt_errors", set())
-            new_errors = [e for e in web_errors if e not in pre_errors]
-            if new_errors:
-                err_msg = " | ".join(new_errors)
-                is_quota = any(k in err_msg.lower() for k in [
-                    "quota", "exhausted", "rate limit", "overloaded", "resource has been exhausted", "try again later"
-                ])
-                if is_quota and getattr(self, "auto_rotate_model", True):
-                    self._emit_status("typing", "Quota exceeded. Switching to another available model...")
-                    logger.warning(f"Quota error detected during generation: {err_msg}. Rotating model...")
-                    rotated = self.rotate_google_ai_studio_model(hwnd)
-                    if rotated:
-                        return "retry_with_new_model"
-
-                self._emit_status("error", f"❌ AI Studio Error: {err_msg}")
-                return f"error: {err_msg}"
-
-            # 4. Check dynamic generation state (throttled OCR)
-            gen_state = self._check_google_ai_studio_generation(hwnd, allow_ocr=should_ocr)
-            if should_ocr:
-                last_ocr_time = time.time()
-            is_generating = gen_state.get("is_generating", False)
-            running_text = gen_state.get("running_text", "")
-            ran_text = gen_state.get("ran_text", "")
-            has_send = gen_state.get("has_send_btn", False)
-            has_stop = gen_state.get("has_stop_btn", False)
-
-            if is_generating:
-                was_generating = True
-                stable_idle_count = 0
-                desc = running_text or f"Running for {int(elapsed)}s"
-                self._emit_status("waiting", f"🔵 AI is generating ({desc})")
-                logger.debug(f"Google AI Studio actively generating: {desc}")
-            else:
-                # Generation is not currently active
-                if was_generating:
-                    # Case A: Was generating, NOW stopped — check for plan dialog first
-                    proceed_clicked = self._click_proceed_uia(hwnd)
-                    if proceed_clicked:
-                        # Plan dialog: reset and wait for the implementation generation
-                        self._log("Auto-clicked 'Proceed' — waiting for AI to implement plan...", "info")
-                        self._emit_status("waiting", "🔵 Clicked 'Proceed' — waiting for implementation...")
-                        was_generating = False
-                        stable_idle_count = 0
-                        time.sleep(2.0)  # Let new generation start
-                        continue
-                    # No plan dialog — truly done
-                    finish_label = ran_text or f"Finished in {int(elapsed)}s"
-                    self._log(f"Google AI Studio generation complete: {finish_label}", "success")
-                    self._emit_status("waiting", f"✅ Generation finished ({finish_label}). Advancing...")
-                    logger.info(f"Google AI Studio completed: {finish_label}.")
-                    time.sleep(1.5)
-                    return "done"
-
-                else:
-                    # Case B: Was not yet marked generating
-                    if elapsed < initial_grace_period:
-                        self._emit_status("waiting", f"🔵 AI starting generation ({int(elapsed)}s)...")
-                    else:
-                        # Beyond grace period: check if already completed or idle
-                        if ran_text:
-                            # Check if "Ran for 0s" — this usually means error (Invalid argument, etc.)
-                            if "ran for 0s" in ran_text.lower() or "ran for 0 s" in ran_text.lower():
-                                # Re-check for errors since 0s completion usually means the API rejected the request
-                                web_errors = self.detect_google_ai_studio_errors(hwnd)
-                                pre_errors = getattr(self, "_pre_prompt_errors", set())
-                                new_errors = [e for e in web_errors if e not in pre_errors]
-                                if new_errors:
-                                    err_msg = " | ".join(new_errors)
-                                    self._emit_status("error", f"\u274c AI Studio Error: {err_msg}")
-                                    return f"error: {err_msg}"
-                            # Finished very quickly
-                            self._log(f"Google AI Studio generation complete: {ran_text}", "success")
-                            time.sleep(1.0)
-                            return "done"
-                        elif has_send and not has_stop:
-                            stable_idle_count += 1
-                            if stable_idle_count >= 5:  # 5 consecutive idle polls before declaring done
-                                logger.info(f"Google AI Studio confirmed idle and ready ({int(elapsed)}s)")
-                                time.sleep(1.0)
-                                return "done"
-
-                        else:
-                            stable_idle_count = 0
-                            self._emit_status("waiting", f"🔵 Waiting for AI response ({int(elapsed)}s)...")
-
-            # Polling delay
-            if self._cancel_wait.wait(timeout=poll_interval):
-                return "cancelled"
+        """Wait on the AI Studio DOM; never infer completion from OCR or coordinates."""
+        if not get_playwright_manager:
+            message = "Google AI Studio completion tracking requires the Playwright DOM engine."
+            self._emit_status("error", message)
+            return f"error: {message}"
+        try:
+            pw = get_playwright_manager(self.browser_session_id)
+            if not pw.is_connected():
+                self._emit_status("waiting", "Reconnecting to the existing AI Studio tab before deciding this step.")
+                # A transient CDP disconnect must not turn a completed response
+                # into a failed step. Reattach only to an already-open tab; never
+                # launch a browser or resend the prompt from this recovery path.
+                try:
+                    reconnected = pw.connect_cdp(create_if_missing=False, url=self.configured_browser_url or None)
+                except Exception as reconnect_error:
+                    reconnected = False
+                    logger.debug("AI Studio CDP reattach failed: %s", reconnect_error)
+                if not reconnected or not pw.is_connected():
+                    message = "The Playwright connection to Google AI Studio was lost while waiting; the prompt was not resent."
+                    self._emit_status("error", message)
+                    return f"error: {message}"
+            return pw.wait_for_completion(
+                timeout_s=max(getattr(self, "_completion_timeout", 2700), 2700),
+                status_callback=self._emit_status,
+                cancel_event=self._cancel_wait,
+                auto_rotate=getattr(self, "auto_rotate_model", True),
+            )
+        except Exception as exc:
+            message = f"Google AI Studio DOM completion tracking failed: {exc}"
+            self._emit_status("error", message)
+            logger.exception(message)
+            return f"error: {message}"
 
     def _is_editor_cpu_busy(self) -> bool:
         """Check if the editor process is using significant CPU.
@@ -3016,7 +3800,7 @@ class EditorBridge:
         
         # DOM Editors (Web Browsers) don't have modal 'Allow Workspace' prompts
         # Blasting blind keyboard shortcuts into a web browser cancels active text.
-        if self._editor == "google_ai_studio":
+        if self._editor in ("google_ai_studio", "antigravity"):
             return False
         
         # Track title stability for CodeX smart prompt detection
@@ -3166,24 +3950,28 @@ class EditorBridge:
         self._press_hotkey(key)
 
     def _clipboard_set(self, text: str):
-        """Set clipboard content"""
+        """Set clipboard content and report failure to automatic-send callers."""
         try:
             process = subprocess.Popen(
                 ["clip"], stdin=subprocess.PIPE, shell=True,
             )
             process.communicate(input=text.encode("utf-16le"))
+            if process.returncode == 0:
+                return True
         except Exception:
-            # Fallback: tkinter
-            try:
-                import tkinter as tk
-                r = tk.Tk()
-                r.withdraw()
-                r.clipboard_clear()
-                r.clipboard_append(text)
-                r.update()
-                r.destroy()
-            except Exception:
-                pass
+            pass
+        # Fallback: tkinter
+        try:
+            import tkinter as tk
+            r = tk.Tk()
+            r.withdraw()
+            r.clipboard_clear()
+            r.clipboard_append(text)
+            r.update()
+            r.destroy()
+            return True
+        except Exception:
+            return False
 
 
 if __name__ == "__main__":

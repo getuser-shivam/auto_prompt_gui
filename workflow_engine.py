@@ -120,6 +120,9 @@ class WorkflowEngine:
     def __init__(self):
         self._current_workflow: Optional[Workflow] = None
         self._current_step_index: int = -1
+        self._resume_workflow: Optional[Workflow] = None
+        self._resume_step_index: Optional[int] = None
+        self._start_step_index: int = 0
         self._running = False
         self._paused = False
         self._cancel_requested = False
@@ -148,6 +151,7 @@ class WorkflowEngine:
         # Stop every X steps logic
         self.stop_every_x = 0  # 0 = disabled
         self._steps_since_last_stop = 0
+        self.on_auto_pause: Optional[Callable[[int], None]] = None
 
         # Callbacks
         self.on_step_start: Optional[Callable[[int, WorkflowStep], None]] = None
@@ -193,6 +197,35 @@ class WorkflowEngine:
         ]
         return any(marker in r_lower for marker in failure_markers)
 
+    @staticmethod
+    def is_usage_limit_failure(result: str) -> bool:
+        """Quota and rate-limit failures need a model change or reset, not blind retries."""
+        text = (result or "").casefold()
+        return any(marker in text for marker in (
+            "quota",
+            "resource exhausted",
+            "resource has been exhausted",
+            "rate limit",
+            "too many requests",
+            "daily usage limit",
+            "usage limit",
+            "limit for the day",
+            "daily limit",
+            "429",
+        ))
+
+    @staticmethod
+    def is_editor_target_failure(result: str) -> bool:
+        """Target/focus mismatches require correcting the selected editor window."""
+        text = (result or "").casefold()
+        return any(marker in text for marker in (
+            "could not focus the antigravity ide window",
+            "active antigravity chat no longer matches",
+            "active antigravity conversation changed",
+            "antigravity did not open a fresh chat",
+            "workflow target mismatch",
+        ))
+
     @property
     def is_running(self) -> bool:
         return self._running
@@ -205,25 +238,51 @@ class WorkflowEngine:
     def current_step_index(self) -> int:
         return self._current_step_index
 
+    @property
+    def resume_step_index(self) -> Optional[int]:
+        """Failed step to resume, if this engine still holds a failed run."""
+        if self._resume_workflow is self._current_workflow:
+            return self._resume_step_index
+        return None
+
     def start(self, workflow: Workflow):
         """Start executing a workflow in a background thread"""
         if self._running:
             raise RuntimeError("A workflow is already running")
 
+        can_resume = (
+            self._resume_workflow is workflow
+            and self._resume_step_index is not None
+            and 0 <= self._resume_step_index < len(workflow.steps)
+        )
         self._current_workflow = workflow
-        self._current_step_index = -1
+        self._start_step_index = self._resume_step_index if can_resume else 0
+        self._current_step_index = self._start_step_index - 1
         self._running = True
         self._paused = False
         self._cancel_requested = False
+        self._steps_since_last_stop = 0
         self._pause_event.set()
 
-        # Reset all step statuses
-        for step in workflow.steps:
+        if can_resume:
+            # Keep successful work intact. Only clear the failed step so Run
+            # retries from that point instead of replaying earlier prompts.
+            step = workflow.steps[self._start_step_index]
             step.status = "pending"
             step.result = ""
             step.started_at = None
             step.completed_at = None
             step.retry_count = 0
+        else:
+            self._resume_workflow = None
+            self._resume_step_index = None
+            # A new run starts at step 1 and clears old run state.
+            for step in workflow.steps:
+                step.status = "pending"
+                step.result = ""
+                step.started_at = None
+                step.completed_at = None
+                step.retry_count = 0
 
         self._thread = threading.Thread(target=self._run_workflow, daemon=True)
         self._thread.start()
@@ -234,6 +293,8 @@ class WorkflowEngine:
             if self._running and not self._paused:
                 self._paused = True
                 self._pause_event.clear()
+                return True
+        return False
 
     def resume(self):
         """Resume a paused workflow"""
@@ -260,7 +321,7 @@ class WorkflowEngine:
             total_steps = len(workflow.steps)
             
             try:
-                i = 0
+                i = self._start_step_index
                 while i < total_steps:
                     step = workflow.steps[i]
 
@@ -295,14 +356,6 @@ class WorkflowEngine:
                         except Exception:
                             pass
 
-                    # Handle "Stop every X steps"
-                    if self.stop_every_x > 0:
-                        self._steps_since_last_stop += 1
-                        if self._steps_since_last_stop >= self.stop_every_x:
-                            self._steps_since_last_stop = 0
-                            self.pause()
-                            logger.info(f"Automatically paused after {self.stop_every_x} steps")
-
                     # Progress callback
                     if self.on_progress:
                         progress = (i / total_steps) * 100
@@ -332,14 +385,44 @@ class WorkflowEngine:
                         failed = True
                         result = f"Exception: {e}"
 
+                    # A user stop during send/wait takes precedence over the
+                    # eventual response result. Do not count it as completed.
+                    if self._cancel_requested:
+                        step.status = "skipped"
+                        step.result = "Cancelled by user."
+                        step.completed_at = datetime.now()
+                        i += 1
+                        continue
+
                     if failed:
                         step.failure_count += 1
                         self.total_steps_failed += 1
                         step.last_error = result
                         logger.warning(f"Step {i + 1} ({step.name}) FAILED: {result}")
 
+                        # Don't blindly resubmit usage-limited prompts: the provider
+                        # must first expose another model or its quota must reset.
+                        usage_limited = self.is_usage_limit_failure(result)
+                        editor_target_failure = self.is_editor_target_failure(result)
+                        retry_allowed = (
+                            self.auto_retry_failed_steps
+                            and not usage_limited
+                            and not editor_target_failure
+                            and step.retry_count < self.step_retry_limit
+                        )
+                        if self.auto_retry_failed_steps and usage_limited:
+                            logger.warning(
+                                "Step %s was not auto-retried because the provider reported a quota/rate limit.",
+                                i + 1,
+                            )
+                        elif self.auto_retry_failed_steps and editor_target_failure:
+                            logger.warning(
+                                "Step %s was not auto-retried because its Antigravity project/window must be corrected.",
+                                i + 1,
+                            )
+
                         # Check if we should rerun this step before proceeding to the next step
-                        if self.auto_retry_failed_steps and step.retry_count < self.step_retry_limit:
+                        if retry_allowed:
                             step.retry_count += 1
                             self.total_step_retries += 1
                             logger.info(f"🔄 Retrying Step {i + 1} (Attempt {step.retry_count}/{self.step_retry_limit})...")
@@ -364,6 +447,8 @@ class WorkflowEngine:
                             step.status = "failed"
                             step.result = result or "Failed"
                             step.completed_at = datetime.now()
+                            self._resume_workflow = workflow
+                            self._resume_step_index = i
 
                             if self.on_error:
                                 try:
@@ -389,6 +474,35 @@ class WorkflowEngine:
                                 self.on_step_complete(i, step, result)
                             except Exception:
                                 pass
+
+                        # The checkpoint is based on successfully completed
+                        # prompts, and pauses at the boundary before another
+                        # prompt can be sent. Never count a running/failed step.
+                        if self.stop_every_x > 0:
+                            self._steps_since_last_stop += 1
+                            if self._steps_since_last_stop >= self.stop_every_x:
+                                self._steps_since_last_stop = 0
+                                has_more_work = (
+                                    any(candidate.enabled for candidate in workflow.steps[i + 1 :])
+                                    or self.loop_mode
+                                )
+                                if has_more_work and self.pause():
+                                    logger.info(
+                                        "Automatically paused after %s successfully completed steps",
+                                        self.stop_every_x,
+                                    )
+                                    if self.on_auto_pause:
+                                        try:
+                                            self.on_auto_pause(self.stop_every_x)
+                                        except Exception:
+                                            pass
+
+                    # Honor manual/checkpoint pause at the completed-step
+                    # boundary before starting cooldown or touching the next step.
+                    if not self._pause_event.is_set():
+                        self._pause_event.wait()
+                    if self._cancel_requested:
+                        break
 
                     # Delay between steps (cooldown)
                     delay = self.global_delay_override if self.global_delay_override is not None else step.delay_after
@@ -416,6 +530,12 @@ class WorkflowEngine:
                 # Workflow loop run complete
                 if not self.loop_mode or self._cancel_requested or workflow_failed:
                     break
+
+                # A checkpoint on the final step must also hold the repeat
+                # timer. Resume releases this wait before the next cycle starts.
+                self._pause_event.wait()
+                if self._cancel_requested or not self.loop_mode:
+                    break
                 
                 # Handle Looping
                 if self.on_workflow_done:
@@ -427,6 +547,7 @@ class WorkflowEngine:
                 # Reset steps for next run
                 for step in workflow.steps:
                     step.status = "pending"
+                self._start_step_index = 0
                 
                 # Wait for interval
                 self._loop_countdown = self.loop_interval
@@ -448,10 +569,22 @@ class WorkflowEngine:
                 logger.error(f"Workflow execution error: {e}")
                 workflow_failed = True
                 workflow_error = f"error: {e}"
+                if 0 <= self._current_step_index < len(workflow.steps):
+                    self._resume_workflow = workflow
+                    self._resume_step_index = self._current_step_index
                 break
 
         # Final completion
         status = "cancelled" if self._cancel_requested else (workflow_error or ("failed" if workflow_failed else "completed"))
+        if status in ("completed", "cancelled"):
+            self._resume_workflow = None
+            self._resume_step_index = None
+        # Clear engine state before notifying the GUI. The sidebar and Stop
+        # button callbacks must never observe a finished workflow as still live.
+        self._running = False
+        self._paused = False
+        self._current_step_index = -1
+
         if self.on_progress:
             try:
                 self.on_progress(len(workflow.steps), len(workflow.steps), 100)
@@ -463,10 +596,6 @@ class WorkflowEngine:
                 self.on_workflow_done(workflow, status)
             except Exception:
                 pass
-
-        self._running = False
-        self._paused = False
-        self._current_step_index = -1
 
     def _create_builtin_workflows(self) -> Dict[str, Workflow]:
         """Create built-in preset workflows"""
