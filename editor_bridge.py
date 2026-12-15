@@ -963,16 +963,49 @@ class EditorBridge:
             expected = project_name.strip().casefold()
             for control in controls:
                 control_type = self._uia_attr(control, "ControlTypeName", "")
-                if control_type not in ("ButtonControl", "HyperlinkControl"):
-                    continue
                 name = str(self._uia_attr(control, "Name", "") or "").strip()
-                if name.casefold() == f"select project, current: {expected}".casefold():
-                    return True
-                if name.casefold() == f"project: {expected}".casefold():
+                if self._antigravity_project_label(control_type, name).casefold() == expected:
                     return True
             return False
         except Exception:
             return False
+
+    @staticmethod
+    def _antigravity_project_label(control_type: str, name: str) -> str:
+        """Read an explicit project selector or the current chat's project breadcrumb.
+
+        Recent Antigravity layouts expose the active chat title as
+        ``<project> / <conversation>`` instead of the older project selector
+        button. Restrict that breadcrumb parsing to visible heading-like
+        controls so a matching word in message content cannot verify a project.
+        """
+        raw_value = str(name or "").strip()
+        if "\n" in raw_value or "\r" in raw_value:
+            return ""
+        value = re.sub(r"\s+", " ", raw_value).strip()
+        if len(value) > 180:
+            return ""
+        folded = value.casefold()
+        selector_types = {"ButtonControl", "ComboBoxControl", "SplitButtonControl"}
+        for prefix in ("select project, current:", "current project:"):
+            if control_type in selector_types and folded.startswith(prefix):
+                return value[len(prefix):].strip()
+
+        if control_type in ("ButtonControl", "HyperlinkControl", "TextControl", "CustomControl"):
+            if folded.startswith("project:"):
+                return value[len("project:"):].strip()
+
+        breadcrumb_types = {"TextControl", "ButtonControl", "HyperlinkControl", "CustomControl"}
+        if control_type in breadcrumb_types:
+            for separator in (" / ", " › ", " > "):
+                parts = [part.strip() for part in value.split(separator) if part.strip()]
+                if len(parts) >= 2:
+                    # Antigravity's workspace breadcrumb may include the machine
+                    # root before the project: "This Computer / <folder> / main".
+                    project_index = 1 if parts[0].casefold() in {"this computer", "my computer"} else 0
+                    if len(parts) > project_index + 1:
+                        return parts[project_index]
+        return ""
 
     @classmethod
     def _find_antigravity_new_conversation_control(cls, document):
@@ -1147,12 +1180,22 @@ class EditorBridge:
                 message_input = control
             if conversation_button is None and control_type == "ButtonControl" and name.startswith("Conversation:"):
                 conversation_button = control
-            if not selected_project and control_type == "ButtonControl" and name.startswith("Select project, current:"):
-                selected_project = name.split("Select project, current:", 1)[-1].strip()
+            if (
+                not selected_project
+                and control_type in ("ButtonControl", "ComboBoxControl", "SplitButtonControl")
+                and name.casefold().startswith((
+                    "select project, current:", "current project:"
+                ))
+            ):
+                selected_project = self._antigravity_project_label(control_type, name)
             if name.casefold() == "you said":
                 user_message_count += 1
-            if not project_breadcrumb and control_type == "HyperlinkControl" and name.startswith("Project:"):
-                project_breadcrumb = name.split("Project:", 1)[-1].strip()
+            if not project_breadcrumb:
+                label = self._antigravity_project_label(control_type, name)
+                if label and control_type in (
+                    "TextControl", "HyperlinkControl", "ButtonControl", "CustomControl"
+                ):
+                    project_breadcrumb = label
         conversation_match = re.search(r"/c/([^/?#]+)", parsed.path)
         conversation_id = conversation_match.group(1) if conversation_match else ""
         return {

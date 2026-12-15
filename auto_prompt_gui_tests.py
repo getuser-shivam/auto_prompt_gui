@@ -229,6 +229,39 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(link.Name, "New Conversation in Project")
         self.assertEqual(actual_project_id, "icampus-project")
 
+    def test_antigravity_current_chat_header_verifies_project_when_picker_route_is_missing(self):
+        class FakeControl:
+            def __init__(self, name, control_type, children=(), value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+                self._value = value
+
+            def GetChildren(self):
+                return self._children
+
+        project_id = "icampus-project-route"
+        document = FakeControl(
+            "Antigravity",
+            "DocumentControl",
+            children=[
+                FakeControl("iCampus_Website / Clean Git History And Branding Removal", "TextControl"),
+                FakeControl("Message Input", "EditControl"),
+            ],
+            value=f"http://127.0.0.1:13295/c/current-chat?project={project_id}",
+        )
+        bridge = object.__new__(EditorBridge)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_document = lambda _hwnd: document
+        bridge._uia_value = lambda control: control._value
+
+        state = bridge._antigravity_page_state_once(1)
+
+        self.assertEqual(state["project_breadcrumb"], "iCampus_Website")
+        self.assertIsNotNone(state["message_input"])
+        self.assertTrue(bridge._antigravity_project_matches(1, "iCampus_Website"))
+        self.assertFalse(bridge._antigravity_project_matches(1, "OtherProject"))
+
     def test_antigravity_existing_project_chat_uses_verified_new_conversation_control(self):
         class FakeControl:
             def __init__(self, name, control_type, children=(), value=""):
@@ -260,7 +293,8 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         bridge._antigravity_document = lambda _hwnd: document
         bridge._antigravity_page_state = lambda _hwnd: {
             "is_home": False,
-            "selected_project": "iCampus_Website",
+            "selected_project": "",
+            "project_breadcrumb": "iCampus_Website",
             "project_id": "icampus-project-route",
             "conversation_id": "old-chat",
             "message_input": object(),
