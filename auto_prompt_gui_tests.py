@@ -229,6 +229,92 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(link.Name, "New Conversation in Project")
         self.assertEqual(actual_project_id, "icampus-project")
 
+    def test_antigravity_existing_project_chat_uses_verified_new_conversation_control(self):
+        class FakeControl:
+            def __init__(self, name, control_type, children=(), value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+                self._value = value
+                self.clicked = False
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+            def Click(self, waitTime=0):
+                self.clicked = True
+
+        new_chat = FakeControl("New Conversation", "ButtonControl")
+        document = FakeControl("Antigravity", "DocumentControl", children=[new_chat])
+        bridge = object.__new__(EditorBridge)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_conversation_id = "old-chat"
+        bridge._antigravity_project_id = "old-project-route"
+        bridge._antigravity_expected_user_message_count = 3
+        bridge._antigravity_message_input = object()
+        bridge._antigravity_new_conversation_required = True
+        bridge._log = lambda *_args: None
+        bridge._antigravity_document = lambda _hwnd: document
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "is_home": False,
+            "selected_project": "iCampus_Website",
+            "project_id": "icampus-project-route",
+            "conversation_id": "old-chat",
+            "message_input": object(),
+            "user_message_count": 3,
+        }
+        bridge._find_antigravity_project_link = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("No project list links are exposed")
+        )
+        bridge._wait_for_antigravity_target = lambda _hwnd, project_id, **kwargs: {
+            "project_id": project_id,
+            "conversation_id": "new-chat",
+            "message_input": object(),
+            "user_message_count": 0,
+        }
+
+        bridge._open_antigravity_workflow_chat(1)
+
+        self.assertTrue(new_chat.clicked)
+        self.assertEqual(bridge._antigravity_project_id, "icampus-project-route")
+        self.assertEqual(bridge._antigravity_conversation_id, "new-chat")
+        self.assertEqual(bridge._antigravity_expected_user_message_count, 0)
+
+    def test_antigravity_existing_chat_does_not_use_new_chat_fallback_for_wrong_project(self):
+        class FakeControl:
+            Name = "New Conversation"
+            ControlTypeName = "ButtonControl"
+            clicked = False
+
+            def GetChildren(self):
+                return []
+
+            def Click(self, waitTime=0):
+                self.clicked = True
+
+        new_chat = FakeControl()
+        document = type("FakeDocument", (), {"Name": "Antigravity", "ControlTypeName": "DocumentControl", "GetChildren": lambda self: [new_chat]})()
+        bridge = object.__new__(EditorBridge)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_document = lambda _hwnd: document
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "is_home": False,
+            "selected_project": "OtherProject",
+            "project_id": "other-project-route",
+            "conversation_id": "other-chat",
+            "message_input": object(),
+        }
+        bridge._find_antigravity_project_link = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("No route")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "No route"):
+            bridge._open_antigravity_workflow_chat(1)
+        self.assertFalse(new_chat.clicked)
+
     def test_antigravity_project_route_fallback_rejects_wrong_or_ambiguous_selection(self):
         class FakeControl:
             def __init__(self, name, control_type, value=""):
@@ -296,6 +382,28 @@ class WorkflowProjectMappingTests(unittest.TestCase):
             "--force-renderer-accessibility",
             str(project.resolve()),
         ])
+
+
+class LoadStepsParsingTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = AutoPromptGUI.__new__(AutoPromptGUI)
+
+    def test_single_numbered_step_is_detected(self):
+        steps = self.runner._extract_steps_from_text(
+            "Steps:\n1. Inspect the project and report its state."
+        )
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["prompt"], "Inspect the project and report its state.")
+
+    def test_multiline_numbered_step_keeps_continuation_lines(self):
+        steps = self.runner._extract_steps_from_text(
+            "Steps:\n1. Inspect the project.\n   Include files and\n   note missing tests.\n2. Summarize findings."
+        )
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(
+            steps[0]["prompt"], "Inspect the project.\nInclude files and\nnote missing tests."
+        )
+        self.assertEqual(steps[1]["prompt"], "Summarize findings.")
 
 
 class WorkflowOptionAvailabilityTests(unittest.TestCase):

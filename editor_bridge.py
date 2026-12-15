@@ -974,6 +974,35 @@ class EditorBridge:
         except Exception:
             return False
 
+    @classmethod
+    def _find_antigravity_new_conversation_control(cls, document):
+        """Find one unambiguous global new-chat action in the current project view."""
+        accepted_names = {
+            "new conversation",
+            "start new conversation",
+            "new conversation in project",
+            "new chat",
+            "start new chat",
+        }
+        matches = []
+        for control in cls._uia_descendants(document):
+            control_type = cls._uia_attr(control, "ControlTypeName", "")
+            if control_type not in ("ButtonControl", "HyperlinkControl"):
+                continue
+            name = re.sub(
+                r"[\W_]+", " ",
+                str(cls._uia_attr(control, "Name", "") or "").casefold(),
+            ).strip()
+            if name in accepted_names:
+                matches.append(control)
+
+        if len(matches) != 1:
+            raise RuntimeError(
+                "Antigravity did not expose exactly one New Conversation control "
+                f"in the verified project view (found {len(matches)})."
+            )
+        return matches[0]
+
     def _find_antigravity_project_link(
         self, document, project_name: str, *, selected_project: str = ""
     ):
@@ -1729,13 +1758,37 @@ class EditorBridge:
         ):
             project_id = current["project_id"]
         else:
-            link, project_id = self._find_antigravity_project_link(
-                document,
-                self._project_path.name,
-                selected_project=(
-                    current.get("selected_project") or current.get("project_breadcrumb", "")
-                ),
-            )
+            selected_project = (
+                current.get("selected_project") or current.get("project_breadcrumb", "")
+            ).strip()
+            try:
+                link, project_id = self._find_antigravity_project_link(
+                    document,
+                    self._project_path.name,
+                    selected_project=selected_project,
+                )
+            except RuntimeError as route_error:
+                # If Antigravity is already open inside the exact mapped project,
+                # use its current project route and one explicit New Conversation
+                # control. The post-click wait still verifies a fresh chat and the
+                # same project before any prompt can be sent.
+                current_project_is_verified = (
+                    selected_project.casefold() == expected_name
+                    and bool(current.get("project_id"))
+                    and current.get("message_input") is not None
+                )
+                if not current_project_is_verified:
+                    raise
+                try:
+                    link = self._find_antigravity_new_conversation_control(document)
+                except RuntimeError as action_error:
+                    raise RuntimeError(
+                        f"Could not start a fresh chat for the verified project "
+                        f"'{self._project_path.name}': {action_error} "
+                        f"Project-route lookup also failed: {route_error} No prompt was sent."
+                    ) from action_error
+                project_id = current["project_id"]
+
             try:
                 link.Click(waitTime=0.1)
             except Exception as exc:

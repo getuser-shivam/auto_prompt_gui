@@ -172,6 +172,7 @@ class AutoPromptGUI:
         self._github_lookup_generation = 0
         self._overlays = {}
         self.chatbot = AIChatbot()
+        self._last_chat_response = ""
         self._overlay: Optional[StepOverlay] = None
 
         # Bind engine callbacks
@@ -1834,8 +1835,10 @@ class AutoPromptGUI:
             path = self.engine.save_workflow(self._active_workflow, self.WORKFLOW_SAVE_DIR)
             self._active_workflow.filepath = path
             self._log(f"Workflow saved to {path}", "success")
+            return path
         except Exception as e:
             self._log(f"Failed to save workflow: {e}", "error")
+            return None
 
     def _delete_workflow(self):
         if not self._active_workflow:
@@ -3727,81 +3730,123 @@ class AutoPromptGUI:
 
     def _on_chat_response(self, response: str):
         """Called from background thread when chatbot responds"""
+        self._last_chat_response = str(response or "")
         self.root.after(0, self._append_chat, f"🤖 {response}\n\n", "bot")
         
         steps = self._extract_steps_from_text(response)
         if steps:
             self.root.after(100, lambda s=json.dumps(steps): self._show_apply_steps_button(s))
 
-    def _extract_steps_from_text(self, text: str) -> List[str]:
-        """Try multiple ways to extract workflow steps from a block of text"""
-        if not text: return []
-        
-        # Pre-clean smart quotes
-        t = text.replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
-        
-        # 1. Try to find the largest bracketed block
-        s = t.find("[")
-        e = t.rfind("]")
-        if s != -1 and e > s:
-            blob = t[s:e+1]
-            try:
-                # Clean markdown
-                if "```" in blob:
-                    matches = re.findall(r"```(?:json)?([\s\S]*?)```", blob)
-                    if matches: blob = matches[0].strip()
-                
-                # Standard JSON
-                try: return json.loads(blob)
-                except:
-                    # Trailing comma
-                    try: return json.loads(re.sub(r",\s*\]", "]", blob))
-                    except: pass
-                    
-                # Single quotes to double quotes (Dangerous but sometimes needed)
-                try:
-                    # Simple heuristic: replace ' with " if not preceded by \
-                    fixed = re.sub(r"(?<!\\)'", '"', blob)
-                    return json.loads(fixed)
-                except: pass
-            except:
-                pass
-        
-        # 2. Heuristic: Look for items that look like steps inside the bracketed area
-        if s != -1 and e > s:
-            inner = t[s+1:e]
-            # Match anything between quotes
-            items = re.findall(r"['\"]([\s\S]*?)['\"]", inner)
-            if len(items) >= 2:
-                # Filter out very short strings that might be keys/garbage
-                steps = [i.strip() for i in items if len(i.strip()) > 10]
-                if steps: return steps
+    @staticmethod
+    def _coerce_step_list(candidate) -> List[object]:
+        """Return a validated list of prompt strings/objects from JSON data."""
+        if isinstance(candidate, dict):
+            for key in ("steps", "workflow_steps", "prompts", "tasks"):
+                if key in candidate:
+                    return AutoPromptGUI._coerce_step_list(candidate[key])
 
-        # 3. Regex for numbered items in the whole text (handles "1. ...", '"1. ..."', etc.)
-        lines = t.split("\n")
+            if any(
+                isinstance(candidate.get(key), str) and candidate[key].strip()
+                for key in ("prompt", "text", "instruction", "content")
+            ):
+                return [candidate]
+
+            for value in candidate.values():
+                if isinstance(value, list):
+                    steps = AutoPromptGUI._coerce_step_list(value)
+                    if steps:
+                        return steps
+            return []
+
+        if not isinstance(candidate, list) or not candidate:
+            return []
+
         steps = []
-        for line in lines:
-            line = line.strip().strip(",").strip()
-            if not line: continue
-            # Look for "1. ", "Step 1: ", etc. (Optionally wrapped in quotes)
-            match = re.search(r"^\"?(\d+[\.\)]|Step\s*\d+:)\s*(.*)", line, re.I)
-            if match:
-                content = match.group(2).strip().strip("\"").strip()
-                steps.append(f"{match.group(1)} {content}")
-        
-        if len(steps) >= 2: return steps
+        for item in candidate:
+            if isinstance(item, str) and item.strip():
+                steps.append(item.strip())
+            elif isinstance(item, dict) and any(
+                isinstance(item.get(key), str) and item[key].strip()
+                for key in ("prompt", "text", "instruction", "content")
+            ):
+                steps.append(item)
+            else:
+                return []
+        return steps
 
-        # 4. Final Fail-safe: Just find any balanced quoted blocks > 30 chars
-        quotes = re.findall(r"['\"]([^'\"]{30,})['\"]", t)
-        if quotes: return quotes
-        
-        # 5. SUPER DUMB FALLBACK: Anything that looks like "1. Something"
-        # finds sequences like: 1. Text, "1. Text", 2) Text, etc.
-        dumb_steps = re.findall(r"(?:\n|^)\s*\"?(\d+[\.\)]\s*[^\"\n\],}]+)", t)
-        if len(dumb_steps) >= 2:
-            return [s.strip().strip("\"").strip() for s in dumb_steps]
-            
-        return []
+    def _extract_steps_from_text(self, text: str) -> List[object]:
+        """Extract complete workflow prompts from JSON or a numbered list."""
+        if not isinstance(text, str) or not text.strip():
+            return []
+
+        normalized = (
+            text.replace("“", "\"")
+            .replace("”", "\"")
+            .replace("‘", "'")
+            .replace("’", "'")
+        )
+        decoder = json.JSONDecoder()
+
+        # Prefer fenced JSON so brackets in surrounding prose cannot corrupt it.
+        fence = chr(96) * 3
+        blocks = re.findall(fence + r"(?:json)?\s*([\s\S]*?)" + fence, normalized, re.IGNORECASE)
+        for block in blocks:
+            try:
+                steps = self._coerce_step_list(json.loads(block.strip()))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if steps:
+                return steps
+
+        try:
+            steps = self._coerce_step_list(json.loads(normalized.strip()))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            steps = []
+        if steps:
+            return steps
+
+        # Parse a JSON value at each possible start instead of greedily taking
+        # the first '[' through the last ']' in the whole response.
+        for match in re.finditer(r"[\[{]", normalized):
+            try:
+                value, _end = decoder.raw_decode(normalized, match.start())
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            steps = self._coerce_step_list(value)
+            if steps:
+                return steps
+
+        # Preserve multiline prompt bodies. Only top-level numbering starts a
+        # new step; indented numbered examples remain part of the current prompt.
+        header_pattern = re.compile(
+            r"^(?:[-*•]\s*)?(?:Step\s+(?P<step_number>\d+)\s*[:.)-]?|"
+            r"(?P<number>\d+)[.)])\s*(?P<body>.*)$",
+            re.IGNORECASE,
+        )
+        items = []
+        current = None
+
+        def finish_item():
+            nonlocal current
+            if current is None:
+                return
+            prompt = "\n".join(current["lines"]).strip()
+            if prompt:
+                items.append({"name": f"Step {current['number']}", "prompt": prompt})
+            current = None
+
+        for line in normalized.splitlines():
+            indent = len(line) - len(line.lstrip(" "))
+            match = header_pattern.match(line.strip()) if indent <= 1 else None
+            if match:
+                finish_item()
+                number = match.group("step_number") or match.group("number")
+                current = {"number": number, "lines": [match.group("body").strip()]}
+            elif current is not None:
+                current["lines"].append(line.strip())
+
+        finish_item()
+        return items
 
     def _on_chat_error(self, error: str):
         """Called from background thread on chatbot error"""
@@ -3812,55 +3857,72 @@ class AutoPromptGUI:
         self.root.after(0, self._chat_status_var.set, status)
 
     def _apply_steps_from_chat(self, json_data: str, auto_start: bool = False):
-        """Parse and apply steps from JSON detected in chat"""
+        """Validate and append extracted prompts to the selected workflow."""
         try:
-            steps = json.loads(json_data)
-            if not isinstance(steps, list):
-                # If it's a dict, try to find a list inside
-                if isinstance(steps, dict):
-                    found_list = None
-                    for v in steps.values():
-                        if isinstance(v, list):
-                            found_list = v
-                            break
-                    if found_list: steps = found_list
-                    else: raise ValueError("JSON must be a list of steps")
-                else:
-                    raise ValueError("JSON must be a list of steps")
+            steps = self._coerce_step_list(json.loads(json_data))
+            if not steps:
+                raise ValueError("No valid prompt steps were found")
 
-            # Create or update workflow
             wf = self._active_workflow
-            if not wf or not (not wf.steps or messagebox.askyesno("Load Steps", f"Add {len(steps)} steps to current workflow?")):
-                # Create a new one
-                name = f"AI_{datetime.now().strftime('%H%M%S')}"
-                wf = Workflow(name=name, description="Steps from chat")
-                self._all_workflows[name] = wf
-                self._select_workflow(name)
-            
-            for s in steps:
-                prompt_val = ""
-                name_val = "Step"
-                if isinstance(s, str):
-                    cleaned_step = s.strip()
-                    if ":" in cleaned_step:
-                        parts = cleaned_step.split(":", 1)
-                        name_val = parts[0].strip()[:30]
-                        if "." in name_val: name_val = name_val.split(".", 1)[1].strip()
-                        prompt_val = parts[1].strip()
-                    else:
-                        prompt_val = cleaned_step
-                elif isinstance(s, dict):
-                    prompt_val = s.get("prompt", s.get("text", ""))
-                    name_val = s.get("name", s.get("title", f"Step {len(wf.steps)+1}"))
-                
+            if not wf:
+                self._append_chat(
+                    "❌ Select a workflow before loading steps. No workflow was created.\n\n",
+                    "error",
+                )
+                return
+
+            if wf.steps and not messagebox.askyesno(
+                "Load Steps", f"Add {len(steps)} steps to '{wf.name}'?", parent=self.root
+            ):
+                self._append_chat(
+                    "ℹ️ Load cancelled; the selected workflow was left unchanged.\n\n",
+                    "system",
+                )
+                return
+
+            new_steps = []
+            next_index = len(wf.steps) + 1
+            for item in steps:
+                if isinstance(item, str):
+                    prompt_val = item.strip()
+                    name_val = f"Step {next_index + len(new_steps)}"
+                else:
+                    prompt_val = next(
+                        (
+                            item.get(key).strip()
+                            for key in ("prompt", "text", "instruction", "content")
+                            if isinstance(item.get(key), str) and item.get(key).strip()
+                        ),
+                        "",
+                    )
+                    name_val = str(
+                        item.get("name")
+                        or item.get("title")
+                        or f"Step {next_index + len(new_steps)}"
+                    ).strip()
                 if prompt_val:
-                    wf.add_step(WorkflowStep(name=name_val, prompt=prompt_val))
-            
+                    new_steps.append(WorkflowStep(name=name_val[:50], prompt=prompt_val))
+
+            if not new_steps:
+                raise ValueError("The detected entries did not contain any non-empty prompts")
+
+            for step in new_steps:
+                wf.add_step(step)
             self._render_steps()
-            self._append_chat(f"✅ Loaded {len(steps)} steps into '{wf.name}'.\n\n", "system")
-            
+            saved_path = self._save_current_workflow()
+            if saved_path:
+                self._append_chat(
+                    f"✅ Loaded and saved {len(new_steps)} steps into '{wf.name}'.\n\n",
+                    "system",
+                )
+            else:
+                self._append_chat(
+                    f"⚠️ Loaded {len(new_steps)} steps into '{wf.name}', but saving failed. Use Save to persist them.\n\n",
+                    "error",
+                )
+
+            self._last_chat_response = ""
             if auto_start:
-                # Give a moment for the UI to update
                 self.root.after(1000, self._run_workflow)
 
         except Exception as e:
@@ -3871,6 +3933,14 @@ class AutoPromptGUI:
         self._chat_display.config(state="normal")
         # Auto-pilot awareness
         auto_start = self._auto_pilot_var.get()
+        apply_state = {"started": False}
+
+        def apply_once():
+            if apply_state["started"]:
+                return
+            apply_state["started"] = True
+            self._apply_steps_from_chat(json_data, auto_start=auto_start)
+
         btn = tk.Button(
             self._chat_display, text="📋 Load these steps" + (" & Run" if auto_start else ""),
             font=("Segoe UI", 9, "bold"),
@@ -3878,7 +3948,7 @@ class AutoPromptGUI:
             activebackground=COLORS["green_dim"] if auto_start else COLORS["accent_hover"], 
             activeforeground="#ffffff",
             relief="flat", bd=0, padx=10, pady=4,
-            command=lambda: self._apply_steps_from_chat(json_data, auto_start=auto_start)
+            command=apply_once
         )
         self._chat_display.window_create(tk.END, window=btn)
         self._chat_display.insert(tk.END, "\n\n")
@@ -3886,24 +3956,25 @@ class AutoPromptGUI:
         self._chat_display.config(state="disabled")
 
         if auto_start:
-            # In auto-pilot mode, we also click it automatically after a small delay!
-            # Or just call the function directly.
-            self.root.after(2000, lambda: self._apply_steps_from_chat(json_data, auto_start=True))
+            # Use the same one-shot callback so a manual click cannot load twice.
+            self.root.after(2000, apply_once)
 
     def _on_manual_load_steps(self):
-        """Scan entire chat history for steps and try to apply them"""
-        # Read directly from the widget for maximum reliability
-        all_text = self._chat_display.get("1.0", tk.END)
-        steps = self._extract_steps_from_text(all_text)
+        """Load steps only from the most recent assistant reply."""
+        response = str(getattr(self, "_last_chat_response", "") or "").strip()
+        if not response:
+            messagebox.showinfo("Load Steps", "There is no recent assistant reply to load steps from.")
+            return
+
+        steps = self._extract_steps_from_text(response)
         
         if steps:
             self._apply_steps_from_chat(json.dumps(steps), auto_start=False)
         else:
-            # Debug info: tell user what we found
-            snippet = all_text.strip()[:100].replace("\n", " ") + "..."
-            messagebox.showinfo("Scan Results", 
-                f"I couldn't find any clear workflow steps in the chat display.\n\n"
-                "Tip: Try asking the AI 'list out the steps one by one clearly'.")
+            messagebox.showinfo(
+                "Load Steps",
+                "No steps were found in the latest assistant reply. Ask it for a numbered list or a JSON list of prompts.",
+            )
 
     def _append_chat(self, text: str, tag: str = ""):
         """Append text to the chat display"""
@@ -3918,6 +3989,7 @@ class AutoPromptGUI:
     def _clear_chat(self):
         """Clear chat history and display"""
         self.chatbot.clear_history()
+        self._last_chat_response = ""
         self._chat_display.config(state="normal")
         self._chat_display.delete("1.0", tk.END)
         self._chat_display.config(state="disabled")
