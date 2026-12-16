@@ -2085,7 +2085,7 @@ class AutoPromptGUI:
                     elif not state.get("is_ai_studio"):
                         issue = "Click Connect / Open Studio to connect to this workflow's Studio URL."
                     elif not state.get("chat_ready"):
-                        issue = "Open the Build chat in the connected Studio tab and wait for the prompt box, then try Run again."
+                        issue = self._studio_chat_readiness_issue(state)
                 except Exception as exc:
                     issue = str(exc)
 
@@ -2630,6 +2630,22 @@ class AutoPromptGUI:
         )
         return state
 
+    @staticmethod
+    def _studio_chat_readiness_issue(state):
+        """Explain why a detected Studio composer cannot accept a workflow prompt."""
+        state = state or {}
+        if state.get("composer_present"):
+            if state.get("composer_blocker") == "environment_variables":
+                return (
+                    "Google AI Studio Build chat is open, but its prompt box is disabled by the "
+                    "environment-variable dialog. Close or complete that dialog, then try Run again."
+                )
+            return (
+                "Google AI Studio Build chat is open, but its prompt box is disabled. "
+                "Resolve the blocking Studio dialog, then try Run again."
+            )
+        return "Open the Build chat in the connected Studio tab and wait for the prompt box, then try Run again."
+
     def _update_connection_status(self, is_connected: bool, browser_state=None, workflow_name=None, editor_key=None):
         """Update the connection button text/color on the main thread."""
         # A slow check for a previously selected workflow must not overwrite the
@@ -2664,7 +2680,13 @@ class AutoPromptGUI:
                 return
             if not state.get("chat_ready"):
                 self._open_url_btn.config(fg=COLORS["yellow"])
-                self._browser_usage_var.set("AI Studio connected · waiting for Build chat")
+                if state.get("composer_present"):
+                    if state.get("composer_blocker") == "environment_variables":
+                        self._browser_usage_var.set("Studio Build chat blocked by environment-variable dialog")
+                    else:
+                        self._browser_usage_var.set("Studio Build chat open · prompt box disabled")
+                else:
+                    self._browser_usage_var.set("AI Studio connected · waiting for Build chat")
                 return
 
             self._open_url_btn.config(fg=COLORS["green"])
@@ -2716,7 +2738,10 @@ class AutoPromptGUI:
             elif state.get("chat_ready") and not state.get("wrong_target"):
                 self._log(f"[{wf_name}] Connected to the Studio chat at {state.get('url') or url}", "success")
             else:
-                self._log(f"[{wf_name}] Browser connected. Open the Build chat in the Studio tab.", "info")
+                self._log(
+                    f"[{wf_name}] {self._studio_chat_readiness_issue(state)}",
+                    "warning" if state.get("composer_present") else "info",
+                )
 
         def _bg_launch():
             state = {}

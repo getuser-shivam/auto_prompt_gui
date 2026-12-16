@@ -70,6 +70,50 @@ class PlaywrightDomTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_build_chat_detects_accessible_name_only_composer(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''
+                    <textarea aria-label="Make changes, add new features, ask for anything"></textarea>
+                    <button aria-label="Send">arrow_upward</button>
+                ''')
+
+                composer = PlaywrightBrowserManager._visible_chat_input(page)
+                state = PlaywrightBrowserManager._inspect_page(page)
+
+                self.assertIsNotNone(composer)
+                self.assertTrue(state["composer_present"])
+                self.assertTrue(state["composer_enabled"])
+                self.assertTrue(state["chat_ready"])
+            finally:
+                browser.close()
+
+    def test_build_chat_reports_environment_variable_dialog_as_composer_blocker(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''
+                    <div role="dialog">
+                      <h2>Enter your environment variable to continue</h2>
+                      <button>Close</button>
+                    </div>
+                    <textarea aria-label="Make changes, add new features, ask for anything" disabled></textarea>
+                    <button aria-label="Send" disabled>arrow_upward</button>
+                ''')
+
+                self.assertIsNone(PlaywrightBrowserManager._visible_chat_input(page))
+                state = PlaywrightBrowserManager._inspect_page(page)
+
+                self.assertTrue(state["composer_present"])
+                self.assertFalse(state["composer_enabled"])
+                self.assertFalse(state["chat_ready"])
+                self.assertEqual(state["composer_blocker"], "environment_variables")
+            finally:
+                browser.close()
+
     def test_quota_classifier_recognizes_studio_daily_limit_banner(self):
         for message in (
             "Upgrade to continue your flow",

@@ -825,19 +825,64 @@ foreach ($root in $roots) {
     # ═══════════════════════════════════════════════════
 
     @staticmethod
-    def _visible_chat_input(page):
-        # Try the current AI Studio app-builder composer first. Keeping this first
-        # avoids scanning every editor on the page before reaching its textarea.
+    def _visible_chat_input(page, *, include_disabled: bool = False):
+        """Find the visible Studio composer, optionally returning it while disabled.
+
+        AI Studio can keep the Build composer mounted while a blocking dialog
+        disables it. Readiness checks need to distinguish that state from a
+        missing Build chat, while prompt submission must still require an enabled
+        input.
+        """
+        disabled_candidate = None
+
+        def consider(locator):
+            nonlocal disabled_candidate
+            try:
+                if not locator.is_visible(timeout=150):
+                    return None
+                try:
+                    enabled = locator.is_enabled(timeout=150)
+                except Exception:
+                    enabled = True
+                if enabled:
+                    return locator
+                if include_disabled and disabled_candidate is None:
+                    disabled_candidate = locator
+            except Exception:
+                pass
+            return None
+
+        # AI Studio's accessible textbox name has changed independently of its
+        # placeholder across Build releases. Prefer its semantic role and name
+        # before relying on concrete textarea/contenteditable markup.
+        try:
+            semantic = page.get_by_role(
+                "textbox", name=re.compile(r"make changes|ask for anything", re.I)
+            ).first
+            found = consider(semantic)
+            if found is not None:
+                return found
+        except Exception:
+            pass
+
+        # Try the current app-builder composer first to avoid scanning unrelated
+        # project editors before reaching its textarea.
         for selector in (
             'textarea[placeholder*="Make changes" i]',
             'textarea[placeholder*="ask for anything" i]',
+            'textarea[aria-label*="Make changes" i]',
+            'textarea[aria-label*="ask for anything" i]',
+            'textarea[data-placeholder*="Make changes" i]',
+            '[role="textbox"][aria-label*="Make changes" i]',
+            '[role="textbox"][aria-label*="ask for anything" i]',
             '[contenteditable="true"][aria-label*="Make changes" i]',
             '[contenteditable="true"][placeholder*="Make changes" i]',
         ):
             try:
                 locator = page.locator(selector).first
-                if locator.is_visible(timeout=200) and locator.is_enabled(timeout=200):
-                    return locator
+                found = consider(locator)
+                if found is not None:
+                    return found
             except Exception:
                 continue
 
@@ -863,14 +908,9 @@ foreach ($root in $roots) {
         for selector in selectors:
             try:
                 locator = page.locator(selector).first
-                if not locator.is_visible(timeout=150):
-                    continue
-                try:
-                    if not locator.is_enabled(timeout=150):
-                        continue
-                except Exception:
-                    pass
-                return locator
+                found = consider(locator)
+                if found is not None:
+                    return found
             except Exception:
                 continue
 
@@ -878,18 +918,30 @@ foreach ($root in $roots) {
         # it as a prompt/chat field. Do not pick an unrelated project textarea.
         try:
             for locator in page.locator('textarea, [contenteditable="true"]').all():
-                if not locator.is_visible(timeout=100):
-                    continue
                 name = " ".join(filter(None, (
                     locator.get_attribute("aria-label", timeout=150),
                     locator.get_attribute("placeholder", timeout=150),
                     locator.get_attribute("data-placeholder", timeout=150),
                 ))).casefold()
                 if any(token in name for token in ("prompt", "chat", "ask", "make changes", "message")):
-                    return locator
+                    found = consider(locator)
+                    if found is not None:
+                        return found
         except Exception:
             pass
-        return None
+        return disabled_candidate if include_disabled else None
+
+    @staticmethod
+    def _visible_composer_blocker(page) -> str:
+        """Identify the environment-variable gate that disables Build input."""
+        pattern = re.compile(r"enter your environment variable to continue", re.I)
+        try:
+            heading = page.get_by_text(pattern).first
+            if heading.is_visible(timeout=100):
+                return "environment_variables"
+        except Exception:
+            pass
+        return ""
 
     @staticmethod
     def _model_downgrade_key(model_name: str) -> tuple:
@@ -1144,6 +1196,9 @@ foreach ($root in $roots) {
             "has_stop_btn": False,
             "has_send_btn": False,
             "chat_ready": False,
+            "composer_present": False,
+            "composer_enabled": False,
+            "composer_blocker": "",
             "chat_changed": False,
             "model": "",
             "usage_text": "",
@@ -1159,7 +1214,21 @@ foreach ($root in $roots) {
         chat_input = None
         if not quick:
             try:
-                chat_input = PlaywrightBrowserManager._visible_chat_input(page)
+                composer = PlaywrightBrowserManager._visible_chat_input(
+                    page, include_disabled=True
+                )
+                state["composer_present"] = composer is not None
+                if composer is not None:
+                    try:
+                        state["composer_enabled"] = composer.is_enabled(timeout=150)
+                    except Exception:
+                        state["composer_enabled"] = True
+                    if state["composer_enabled"]:
+                        chat_input = composer
+                    else:
+                        state["composer_blocker"] = (
+                            PlaywrightBrowserManager._visible_composer_blocker(page)
+                        )
             except Exception:
                 pass
             state["chat_ready"] = chat_input is not None
@@ -1340,6 +1409,16 @@ foreach ($root in $roots) {
             if time.time() >= deadline:
                 if state.get("requires_login"):
                     raise TimeoutError("Google AI Studio login was not completed within 120 seconds")
+                if state.get("composer_present") and not state.get("composer_enabled"):
+                    if state.get("composer_blocker") == "environment_variables":
+                        raise RuntimeError(
+                            "Google AI Studio Build chat is open, but its prompt box is disabled by the "
+                            "environment-variable dialog. Close or complete that dialog, then try again."
+                        )
+                    raise RuntimeError(
+                        "Google AI Studio Build chat is open, but its prompt box is disabled. "
+                        "Resolve the blocking Studio dialog, then try again."
+                    )
                 raise RuntimeError("Google AI Studio is open, but its chat input was not found. Open a chat screen and try again.")
             if cancel_event:
                 cancel_event.wait(timeout=0.9)
@@ -1570,6 +1649,8 @@ foreach ($root in $roots) {
         session_id = self._session_id()
         empty = {
             "connected": False, "is_ai_studio": False, "chat_ready": False,
+            "composer_present": False, "composer_enabled": False,
+            "composer_blocker": "",
             "url": "", "title": "", "model": "", "usage_text": "",
             "usage_remaining": None,
             "is_generating": False, "is_finished": False, "status_text": "",

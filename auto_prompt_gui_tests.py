@@ -652,6 +652,27 @@ class WorkflowOptionAvailabilityTests(unittest.TestCase):
         self.assertIn("not used by Antigravity", runner._use_ocr_cb.options["text"])
 
 
+class GoogleAIStudioReadinessTests(unittest.TestCase):
+    def test_disabled_build_composer_reports_environment_variable_dialog(self):
+        issue = AutoPromptGUI._studio_chat_readiness_issue({
+            "composer_present": True,
+            "composer_enabled": False,
+            "composer_blocker": "environment_variables",
+        })
+
+        self.assertIn("Build chat is open", issue)
+        self.assertIn("environment-variable dialog", issue)
+        self.assertNotIn("Open the Build chat", issue)
+
+    def test_absent_composer_still_requests_build_chat(self):
+        issue = AutoPromptGUI._studio_chat_readiness_issue({
+            "composer_present": False,
+            "chat_ready": False,
+        })
+
+        self.assertIn("Open the Build chat", issue)
+
+
 class AntigravityUIAValueTests(unittest.TestCase):
     def test_url_read_falls_back_to_legacy_accessibility_value(self):
         class FakeControl:
