@@ -1,4 +1,6 @@
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -440,6 +442,74 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(bridge._antigravity_project_id, "icampus-project-route")
         self.assertEqual(bridge._antigravity_conversation_id, "new-chat")
         self.assertEqual(bridge._antigravity_expected_user_message_count, 0)
+
+    def test_antigravity_resume_reopens_only_the_exact_saved_iCampus_chat(self):
+        class FakeControl:
+            def __init__(self, name, control_type, value="", children=()):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._value = value
+                self._children = list(children)
+                self.clicked = False
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+            def Click(self, waitTime=0):
+                self.clicked = True
+
+        saved_chat = FakeControl(
+            "Git Main Branch Cleanup",
+            "HyperlinkControl",
+            "http://127.0.0.1:9936/c/saved-chat",
+        )
+        project_picker = FakeControl(
+            "Select project, current: iCampus_Website", "ButtonControl"
+        )
+        composer = FakeControl("Message input", "ComboBoxControl")
+        document = FakeControl(
+            "Antigravity", "DocumentControl", children=[project_picker, composer, saved_chat]
+        )
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "saved-chat"
+        bridge._antigravity_expected_user_message_count = 8
+        bridge._antigravity_message_input = None
+        bridge._antigravity_resume_mode = True
+        bridge._antigravity_new_conversation_required = False
+        bridge._antigravity_target_lock = threading.RLock()
+        bridge._find_editor_window = lambda: 123
+        bridge._antigravity_document = lambda _hwnd: document
+        bridge._antigravity_project_matches = lambda _hwnd, name: name == "iCampus_Website"
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "url": "http://127.0.0.1:9936/",
+            "project_id": "",
+            "conversation_id": "",
+            "selected_project": "iCampus_Website",
+            "message_input": composer,
+            "user_message_count": 0,
+            "is_home": True,
+        }
+        bridge._wait_for_antigravity_target = lambda *_args, **_kwargs: {
+            "project_id": "icampus-project",
+            "conversation_id": "saved-chat",
+            "selected_project": "iCampus_Website",
+            "message_input": composer,
+            "user_message_count": 8,
+        }
+        bridge._log = lambda *_args: None
+
+        result = bridge._ensure_antigravity_workflow_target()
+
+        self.assertEqual(result, 123)
+        self.assertTrue(saved_chat.clicked)
+        self.assertEqual(bridge._antigravity_conversation_id, "saved-chat")
+        self.assertEqual(bridge._antigravity_expected_user_message_count, 8)
 
     def test_antigravity_existing_chat_does_not_use_new_chat_fallback_for_wrong_project(self):
         class FakeControl:
@@ -917,6 +987,167 @@ class AntigravityCompletionGateTests(unittest.TestCase):
             result = bridge._wait_for_completion()
 
         self.assertEqual(result, "done")
+
+    def test_wait_fails_fast_when_antigravity_leaves_the_verified_chat(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._completion_timeout = 2700
+        bridge._poll_interval = 0.001
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "expected-chat"
+        bridge._antigravity_wait_baseline = {"user_count": 0, "response_action_count": 0}
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "project_id": "icampus-project",
+            "conversation_id": "different-chat",
+            "is_home": False,
+        }
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 1,
+            "agent_after_latest_user": False,
+            "status": "",
+            "response_text": "",
+            "composer_available": True,
+            "generation_active": False,
+        }
+        bridge._visual_detector = SimpleNamespace(
+            is_generating=lambda _hwnd: False,
+            _last_state="ready_empty",
+        )
+        bridge._emit_status = lambda *_args: None
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            result = bridge._wait_for_antigravity_completion(1, time.time())
+
+        self.assertIn("left the verified chat", result)
+        self.assertIn("prompt was already submitted", result)
+        self.assertIn("no later step was sent", result)
+
+    def test_wait_checks_route_even_when_transcript_tree_is_unreadable(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._completion_timeout = 2700
+        bridge._poll_interval = 0.001
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "expected-chat"
+        bridge._antigravity_wait_baseline = {"user_count": 0, "response_action_count": 0}
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "project_id": "icampus-project",
+            "conversation_id": "different-chat",
+            "is_home": False,
+        }
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: None
+        bridge._visual_detector = SimpleNamespace(
+            is_generating=lambda _hwnd: False,
+            _last_state="unknown",
+        )
+        bridge._emit_status = lambda *_args: None
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            result = bridge._wait_for_antigravity_completion(1, time.time())
+
+        self.assertIn("left the verified chat", result)
+        self.assertIn("no later step was sent", result)
+
+    def test_wait_fails_fast_when_antigravity_response_tree_stays_unreadable(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._completion_timeout = 2700
+        bridge._poll_interval = 0.001
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "expected-chat"
+        bridge._antigravity_wait_baseline = {"user_count": 0, "response_action_count": 0}
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "project_id": "icampus-project",
+            "conversation_id": "expected-chat",
+            "is_home": False,
+        }
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: None
+        bridge._visual_detector = SimpleNamespace(
+            is_generating=lambda _hwnd: False,
+            _last_state="unknown",
+        )
+        bridge._emit_status = lambda *_args: None
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            result = bridge._wait_for_antigravity_completion(1, time.time())
+
+        self.assertIn("response controls stayed unreadable for 15 checks", result)
+        self.assertIn("no later step was sent", result)
+
+    def test_wait_never_advances_from_a_completed_snapshot_if_route_is_unverified(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._completion_timeout = 2700
+        bridge._poll_interval = 0.001
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "expected-chat"
+        bridge._antigravity_wait_baseline = {"user_count": 0, "response_action_count": 0}
+        bridge._antigravity_page_state = lambda _hwnd: (_ for _ in ()).throw(
+            RuntimeError("Antigravity route tree unavailable")
+        )
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 1,
+            "agent_after_latest_user": True,
+            "status": "Worked for 2m",
+            "response_text": "Step finished.",
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+        }
+        bridge._visual_detector = SimpleNamespace(
+            is_generating=lambda _hwnd: False,
+            _last_state="ready_blue",
+        )
+        bridge._emit_status = lambda *_args: None
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            result = bridge._wait_for_antigravity_completion(1, time.time())
+
+        self.assertIn("project/chat route stayed unreadable for 15 checks", result)
+        self.assertIn("no later step was sent", result)
+
+    def test_wait_fails_fast_when_submitted_prompt_never_appears(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._completion_timeout = 2700
+        bridge._poll_interval = 0.001
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._antigravity_project_id = "icampus-project"
+        bridge._antigravity_conversation_id = "expected-chat"
+        bridge._antigravity_wait_baseline = {"user_count": 1, "response_action_count": 0}
+        bridge._antigravity_page_state = lambda _hwnd: {
+            "project_id": "icampus-project",
+            "conversation_id": "expected-chat",
+            "is_home": False,
+        }
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 1,
+            "agent_after_latest_user": False,
+            "status": "",
+            "response_text": "",
+            "composer_available": True,
+            "generation_active": False,
+        }
+        bridge._visual_detector = SimpleNamespace(
+            is_generating=lambda _hwnd: False,
+            _last_state="ready_empty",
+        )
+        bridge._emit_status = lambda *_args: None
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            result = bridge._wait_for_antigravity_completion(1, time.time() - 31)
+
+        self.assertIn("did not show the submitted prompt", result)
+        self.assertIn("no later step was sent", result)
 
     def test_wait_returns_immediately_when_current_reply_send_control_is_ready(self):
         bridge = object.__new__(EditorBridge)

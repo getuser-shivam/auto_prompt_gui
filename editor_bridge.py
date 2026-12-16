@@ -1103,6 +1103,31 @@ class EditorBridge:
             )
         return matches[0]
 
+    @classmethod
+    def _find_antigravity_conversation_control(cls, document, conversation_id: str):
+        """Find the exact saved conversation route, never by a fuzzy title match."""
+        from urllib.parse import urlsplit
+
+        expected_path = f"/c/{str(conversation_id or '').strip()}"
+        if expected_path == "/c/":
+            raise RuntimeError("No verified Antigravity conversation ID is available.")
+        matches = []
+        for control in cls._uia_descendants(document):
+            if cls._uia_attr(control, "ControlTypeName", "") != "HyperlinkControl":
+                continue
+            url = cls._uia_value(control)
+            try:
+                if urlsplit(url).path.rstrip("/") == expected_path:
+                    matches.append(control)
+            except Exception:
+                continue
+        if len(matches) != 1:
+            raise RuntimeError(
+                "Could not find one exact link for the workflow's saved Antigravity chat "
+                f"(found {len(matches)}). No prompt was sent."
+            )
+        return matches[0]
+
     def _find_antigravity_project_link(
         self, document, project_name: str, *, selected_project: str = ""
     ):
@@ -1995,14 +2020,89 @@ class EditorBridge:
             if self._antigravity_new_conversation_required:
                 self._open_antigravity_workflow_chat(hwnd)
             else:
+                state = self._antigravity_page_state(hwnd)
                 if not self._antigravity_project_id:
-                    state = self._antigravity_page_state(hwnd)
                     self._antigravity_project_id = state.get("project_id", "")
+                    if not self._antigravity_project_id:
+                        visible_project = (
+                            state.get("selected_project")
+                            or state.get("project_breadcrumb")
+                            or ""
+                        ).strip()
+                        if visible_project.casefold() == self._project_path.name.casefold():
+                            _, self._antigravity_project_id = self._find_antigravity_project_link(
+                                self._antigravity_document(hwnd),
+                                self._project_path.name,
+                                selected_project=visible_project,
+                            )
                 if not self._antigravity_project_id:
                     raise RuntimeError("The active Antigravity chat has no verifiable project route. No prompt was sent.")
-                state = self._wait_for_antigravity_target(
-                    hwnd, self._antigravity_project_id, require_new_chat=False
-                )
+
+                if (
+                    self._antigravity_resume_mode
+                    and not self._antigravity_conversation_id
+                    and not state.get("conversation_id")
+                ):
+                    raise RuntimeError(
+                        "Antigravity is on the iCampus_Website project home, and the runner has no saved "
+                        "conversation ID for the pending step. Open that existing iCampus chat before Resume; "
+                        "the prompt was not resent."
+                    )
+
+                if (
+                    not self._antigravity_conversation_id
+                    and state.get("conversation_id")
+                    and self._antigravity_state_matches_project(
+                        hwnd, state, self._antigravity_project_id
+                    )
+                ):
+                    self._antigravity_conversation_id = state["conversation_id"]
+
+                if (
+                    self._antigravity_conversation_id
+                    and state.get("conversation_id") != self._antigravity_conversation_id
+                ):
+                    if not self._antigravity_state_matches_project(
+                        hwnd, state, self._antigravity_project_id
+                    ):
+                        raise RuntimeError(
+                            "Antigravity left the verified iCampus_Website project; "
+                            "the saved workflow chat was not opened and no prompt was sent."
+                        )
+                    document = self._antigravity_document(hwnd)
+                    link = self._find_antigravity_conversation_control(
+                        document, self._antigravity_conversation_id
+                    )
+                    previous_expected_count = self._antigravity_expected_user_message_count
+                    self._antigravity_expected_user_message_count = None
+                    try:
+                        link.Click(waitTime=0.1)
+                        state = self._wait_for_antigravity_target(
+                            hwnd, self._antigravity_project_id, require_new_chat=False
+                        )
+                        if not self._antigravity_same_verified_chat(
+                            state,
+                            self._project_path.name,
+                            self._antigravity_conversation_id,
+                        ):
+                            raise RuntimeError(
+                                "Antigravity did not reopen the exact saved iCampus_Website chat. "
+                                "No prompt was sent."
+                            )
+                    except Exception:
+                        self._antigravity_expected_user_message_count = previous_expected_count
+                        raise
+                    self._antigravity_expected_user_message_count = state.get(
+                        "user_message_count", 0
+                    )
+                    self._log(
+                        "Reopened the exact saved Antigravity chat for iCampus_Website before resuming.",
+                        "info",
+                    )
+                else:
+                    state = self._wait_for_antigravity_target(
+                        hwnd, self._antigravity_project_id, require_new_chat=False
+                    )
                 if self._antigravity_expected_user_message_count is None:
                     self._antigravity_expected_user_message_count = state.get("user_message_count", 0)
                 conversation_id = state.get("conversation_id", "")
@@ -3269,13 +3369,28 @@ class EditorBridge:
         markerless_response_stable_count = 0
         poll_interval = max(0.1, float(getattr(self, "_poll_interval", 1.0)))
         transient_read_errors = 0
+        route_mismatch_count = 0
+        route_read_errors = 0
+        unreadable_snapshot_count = 0
+        expected_project_id = str(getattr(self, "_antigravity_project_id", "") or "")
+        expected_conversation_id = str(getattr(self, "_antigravity_conversation_id", "") or "")
+        baseline = getattr(self, "_antigravity_wait_baseline", None) or {}
+        try:
+            baseline_user_count = int(baseline.get("user_count", 0))
+        except (TypeError, ValueError):
+            baseline_user_count = 0
+        last_detail = "No Antigravity reply state was readable"
 
         while True:
             if self._cancel_wait.is_set():
                 return "cancelled"
             elapsed = time.time() - start_time
             if elapsed >= self._completion_timeout:
-                return "timeout"
+                return (
+                    f"error: Antigravity timed out after {self._completion_timeout}s. "
+                    f"Last observed state: {last_detail}. The step remains pending; "
+                    "the prompt was not resent and no later step was sent."
+                )
 
             try:
                 generating = self.visual_detector.is_generating(hwnd) if hwnd else False
@@ -3283,6 +3398,102 @@ class EditorBridge:
                 snapshot = self._antigravity_conversation_snapshot(hwnd) if hwnd else None
                 if snapshot is not None and generating:
                     snapshot["generation_active"] = True
+
+                route_detail = ""
+                if expected_project_id or expected_conversation_id:
+                    try:
+                        chat_state = self._antigravity_page_state(hwnd) if hwnd else {}
+                    except Exception as exc:
+                        route_read_errors += 1
+                        route_detail = "Antigravity project/chat route is unreadable"
+                        last_detail = f"Antigravity project/chat route could not be verified: {exc}"
+                        if route_read_errors >= 15:
+                            return (
+                                "error: Antigravity's project/chat route stayed unreadable for 15 checks. "
+                                "The submitted step remains pending; it was not resent and no later step was sent."
+                            )
+                        chat_state = None
+                    else:
+                        route_read_errors = 0
+                else:
+                    chat_state = None
+
+                if chat_state is not None:
+                    current_conversation_id = str(chat_state.get("conversation_id") or "")
+                    route_matches = (
+                        not expected_project_id
+                        or self._antigravity_state_matches_project(
+                            hwnd, chat_state, expected_project_id
+                        )
+                    )
+                    if (
+                        not route_matches
+                        and expected_conversation_id
+                        and self._antigravity_same_verified_chat(
+                            chat_state,
+                            getattr(getattr(self, "_project_path", None), "name", ""),
+                            expected_conversation_id,
+                        )
+                    ):
+                        # Reauthentication can rotate the local project route
+                        # while preserving the exact verified chat.
+                        route_matches = True
+                        if chat_state.get("project_id"):
+                            expected_project_id = str(chat_state["project_id"])
+                            self._antigravity_project_id = expected_project_id
+                    conversation_matches = (
+                        not expected_conversation_id
+                        or current_conversation_id == expected_conversation_id
+                    )
+                    if chat_state.get("is_home") and expected_conversation_id:
+                        conversation_matches = False
+
+                    if not route_matches:
+                        route_detail = (
+                            "Antigravity is no longer showing the verified iCampus_Website project"
+                        )
+                    elif not conversation_matches:
+                        route_detail = (
+                            "Antigravity left the verified chat for this submitted step"
+                        )
+                    elif not expected_conversation_id and current_conversation_id:
+                        # A workflow can start from the project home route. Bind
+                        # the newly-created chat once Antigravity exposes it.
+                        expected_conversation_id = current_conversation_id
+                        self._antigravity_conversation_id = current_conversation_id
+
+                    if route_detail:
+                        route_mismatch_count += 1
+                        last_detail = route_detail
+                        if route_mismatch_count >= 3:
+                            return (
+                                f"error: {route_detail}. The prompt was already submitted and "
+                                "will not be resent; this step remains pending and no later step was sent."
+                            )
+                    else:
+                        route_mismatch_count = 0
+
+                if snapshot is None:
+                    unreadable_snapshot_count += 1
+                    if unreadable_snapshot_count >= 15:
+                        return (
+                            "error: Antigravity's response controls stayed unreadable for 15 checks. "
+                            "The submitted step remains pending; it was not resent and no later step was sent."
+                        )
+                else:
+                    unreadable_snapshot_count = 0
+
+                if (
+                    snapshot is not None
+                    and int(snapshot.get("user_count", 0) or 0) <= baseline_user_count
+                    and elapsed >= 30
+                    and not generating
+                ):
+                    return (
+                        "error: Antigravity did not show the submitted prompt in the verified "
+                        "iCampus_Website chat within 30 seconds. The step remains pending; "
+                        "the prompt was not resent and no later step was sent."
+                    )
 
                 can_advance, detail = self._antigravity_completion_gate(
                     self._antigravity_wait_baseline, snapshot
@@ -3329,6 +3540,14 @@ class EditorBridge:
                 else:
                     last_markerless_response = ""
                     markerless_response_stable_count = 0
+
+                if route_detail:
+                    if route_read_errors:
+                        detail = f"{route_detail} ({route_read_errors}/15 reads)"
+                    else:
+                        detail = f"{route_detail} ({route_mismatch_count}/3 checks)"
+                    can_advance = False
+                last_detail = detail
 
                 if can_advance:
                     logger.info("Antigravity completion confirmed from the current response and ready composer")
