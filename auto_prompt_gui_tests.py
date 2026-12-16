@@ -229,6 +229,164 @@ class WorkflowProjectMappingTests(unittest.TestCase):
         self.assertEqual(link.Name, "New Conversation in Project")
         self.assertEqual(actual_project_id, "icampus-project")
 
+    def test_antigravity_project_route_retries_after_account_refresh(self):
+        class FakeControl:
+            def __init__(self, name, control_type, children=(), value=""):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+                self._value = value
+                self.clicked = False
+
+            def GetChildren(self):
+                return self._children
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self._value)
+
+            def Click(self, waitTime=0):
+                self.clicked = True
+
+        old_document = FakeControl("Antigravity", "DocumentControl")
+        fresh_link = FakeControl(
+            "New Conversation in Project",
+            "HyperlinkControl",
+            value="http://127.0.0.1:4590/?project=icampus-project",
+        )
+        fresh_document = FakeControl(
+            "Antigravity",
+            "DocumentControl",
+            children=[
+                FakeControl("iCampus_Website", "TextControl"),
+                fresh_link,
+            ],
+        )
+        bridge = object.__new__(EditorBridge)
+        bridge._project_path = Path("C:/Projects/iCampus_Website")
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._antigravity_document_calls = 0
+        bridge._page_state_calls = 0
+        bridge._emit_status = lambda *_args: None
+        bridge._log = lambda *_args: None
+        bridge._antigravity_document = lambda _hwnd: (
+            setattr(bridge, "_antigravity_document_calls", bridge._antigravity_document_calls + 1)
+            or (old_document if bridge._antigravity_document_calls == 1 else fresh_document)
+        )
+
+        def page_state(_hwnd):
+            bridge._page_state_calls += 1
+            if bridge._page_state_calls == 1:
+                return {
+                    "is_home": False,
+                    "selected_project": "OtherProject",
+                    "project_id": "other-project",
+                    "conversation_id": "old-chat",
+                    "message_input": None,
+                }
+            return {
+                "is_home": False,
+                "selected_project": "iCampus_Website",
+                "project_id": "icampus-project",
+                "conversation_id": "old-chat",
+                "message_input": object(),
+            }
+
+        bridge._antigravity_page_state = page_state
+        bridge._wait_for_antigravity_target = lambda _hwnd, project_id, **_kwargs: {
+            "project_id": project_id,
+            "conversation_id": "new-chat",
+            "message_input": object(),
+            "user_message_count": 0,
+        }
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            bridge._open_antigravity_workflow_chat(1)
+
+        self.assertTrue(fresh_link.clicked)
+        self.assertEqual(bridge._antigravity_project_id, "icampus-project")
+        self.assertEqual(bridge._antigravity_conversation_id, "new-chat")
+
+    def test_antigravity_foreground_focus_retries_transient_windows_rejection(self):
+        class FakeUser32:
+            def __init__(self):
+                self.foreground_attempts = 0
+
+            def ShowWindow(self, _hwnd, _command):
+                pass
+
+            def BringWindowToTop(self, _hwnd):
+                pass
+
+            def SetForegroundWindow(self, _hwnd):
+                self.foreground_attempts += 1
+
+            def GetForegroundWindow(self):
+                return 123 if self.foreground_attempts >= 3 else 99
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            focused = EditorBridge._bring_window_to_foreground(
+                123, FakeUser32(), attempts=4
+            )
+
+        self.assertTrue(focused)
+
+    def test_antigravity_foreground_restores_minimized_window_before_focus(self):
+        class FakeUser32:
+            def __init__(self):
+                self.minimized = True
+                self.restored = False
+                self.foreground = 99
+
+            def IsIconic(self, _hwnd):
+                return self.minimized
+
+            def ShowWindow(self, _hwnd, command):
+                if command == 9:
+                    self.minimized = False
+                    self.restored = True
+
+            def BringWindowToTop(self, _hwnd):
+                pass
+
+            def SetForegroundWindow(self, hwnd):
+                self.foreground = hwnd
+
+            def GetForegroundWindow(self):
+                return self.foreground
+
+        user32 = FakeUser32()
+        with patch("editor_bridge.time.sleep", return_value=None):
+            focused = EditorBridge._bring_window_to_foreground(123, user32)
+
+        self.assertTrue(focused)
+        self.assertTrue(user32.restored)
+
+    def test_antigravity_composer_focus_can_recover_and_verifies_target_window(self):
+        class FakeUser32:
+            foreground = 99
+
+            def GetForegroundWindow(self):
+                return self.foreground
+
+        user32 = FakeUser32()
+
+        class FakeComposer:
+            HasKeyboardFocus = True
+
+            def SetFocus(self):
+                user32.foreground = 123
+
+        bridge = EditorBridge.__new__(EditorBridge)
+        bridge._antigravity_message_input = FakeComposer()
+
+        with patch("editor_bridge.time.sleep", return_value=None):
+            self.assertTrue(bridge._focus_antigravity_message_input(123, user32))
+
+        user32.foreground = 99
+        bridge._antigravity_message_input.SetFocus = lambda: None
+        with patch("editor_bridge.time.sleep", return_value=None):
+            self.assertFalse(bridge._focus_antigravity_message_input(123, user32))
+
     def test_antigravity_existing_project_chat_uses_verified_new_conversation_control(self):
         class FakeControl:
             def __init__(self, name, control_type, children=(), value=""):
@@ -589,6 +747,148 @@ class AntigravityCompletionGateTests(unittest.TestCase):
         self.assertIn("2 tasks running", snapshot["response_text"])
         self.assertTrue(EditorBridge._antigravity_reports_pending_work(snapshot["response_text"]))
 
+    def test_snapshot_captures_latest_user_text_for_safe_resume(self):
+        class FakeControl:
+            def __init__(self, name, control_type="TextControl", children=()):
+                self.Name = name
+                self.ControlTypeName = control_type
+                self._children = list(children)
+
+            def GetChildren(self):
+                return self._children
+
+        document = FakeControl("document", "PaneControl", children=[
+            FakeControl("You said", "HeadingControl"),
+            FakeControl("Generate the campus visual assets."),
+            FakeControl("Agent said", "HeadingControl"),
+            FakeControl("The assets are ready."),
+            FakeControl("content_copy", "ButtonControl"),
+            FakeControl("thumb_up", "ButtonControl"),
+            FakeControl("Message input", "ComboBoxControl"),
+        ])
+        bridge = object.__new__(EditorBridge)
+        bridge._antigravity_document = lambda _hwnd: document
+
+        snapshot = bridge._antigravity_conversation_snapshot(1)
+
+        self.assertEqual(snapshot["latest_user_text"], "Generate the campus visual assets.")
+        self.assertEqual(
+            EditorBridge._normalize_antigravity_prompt(
+                "Generate high-resolution optimized images, videos, and visual assets that "
+                "significantly boost the product's aesthetic appeal and deliver a consistent "
+                "engaging user experience across all platforms."
+            ),
+            EditorBridge._normalize_antigravity_prompt(
+                "Generate high‑resolution, optimized images, videos, and visual assets that "
+                "significantly boost the product’s aesthetic appeal and deliver a consistent, "
+                "engaging user experience across all platforms."
+            ),
+        )
+
+    def test_resume_attaches_to_matching_submitted_antigravity_turn(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._antigravity_resume_mode = True
+        bridge._antigravity_expected_user_message_count = 4
+        bridge._antigravity_wait_baseline = {
+            "user_count": 4,
+            "response_action_count": 0,
+            "background_task_count": 14,
+        }
+        def ensure_target():
+            if bridge._antigravity_expected_user_message_count is not None:
+                raise AssertionError("Resume must accept the already-submitted user turn")
+            bridge._antigravity_expected_user_message_count = 5
+            return 123
+
+        bridge._ensure_antigravity_workflow_target = ensure_target
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 5,
+            "latest_user_text": "Generate the campus visual assets.",
+            "agent_after_latest_user": True,
+            "status": "Worked for 2m",
+            "response_text": "The assets are ready.",
+            "background_task_count": 29,
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+            "response_action_count": 3,
+            "send_button_ready": True,
+        }
+        bridge._wait_for_completion = lambda: "done"
+        bridge._emit_status = lambda *_args: None
+        bridge._log = lambda *_args: None
+
+        result = bridge._resume_matching_antigravity_turn(
+            "Generate the campus visual assets."
+        )
+
+        self.assertEqual(result[1], "done")
+        self.assertIn("without resending", result[0])
+        self.assertEqual(bridge._antigravity_expected_user_message_count, 5)
+
+    def test_resume_workflow_reuses_exact_live_step_without_submitting_it_again(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._mode = "auto_interact"
+        bridge._antigravity_resume_mode = True
+        bridge._antigravity_expected_user_message_count = 4
+        bridge._antigravity_wait_baseline = {
+            "user_count": 4,
+            "response_action_count": 12,
+        }
+        bridge._cancel_wait = SimpleNamespace(
+            is_set=lambda: False,
+            wait=lambda **_kwargs: False,
+        )
+        bridge._post_completion_delay = 0
+        bridge._ensure_antigravity_workflow_target = lambda: 123
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 5,
+            "latest_user_text": (
+                "Generate high‑resolution, optimized images, videos, and visual assets "
+                "that significantly boost the product’s aesthetic appeal and deliver a "
+                "consistent, engaging user experience across all platforms."
+            ),
+            "agent_after_latest_user": True,
+            "status": "Worked for 6m",
+            "response_text": "5/5 steps. Verify clean tree and commit history scan finished.",
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+            "response_action_count": 15,
+            "send_button_ready": True,
+        }
+        bridge._wait_for_completion = lambda: "done"
+        bridge._emit_status = lambda *_args: None
+        bridge._log = lambda *_args: None
+        submitted = []
+        bridge._send_via_auto_interact = lambda prompt, **_kwargs: submitted.append(prompt)
+
+        result = bridge._send_and_wait_locked(
+            "Generate high-resolution optimized images, videos, and visual assets "
+            "that significantly boost the product's aesthetic appeal and deliver a "
+            "consistent engaging user experience across all platforms."
+        )
+
+        self.assertIn("without resending", result)
+        self.assertIn("AI conversation completed", result)
+        self.assertEqual(submitted, [])
+
+    def test_resume_does_not_claim_a_different_latest_antigravity_prompt(self):
+        bridge = object.__new__(EditorBridge)
+        bridge._editor = "antigravity"
+        bridge._antigravity_resume_mode = True
+        bridge._ensure_antigravity_workflow_target = lambda: 123
+        bridge._antigravity_conversation_snapshot = lambda _hwnd: {
+            "user_count": 5,
+            "latest_user_text": "A different workflow prompt.",
+        }
+
+        self.assertIsNone(
+            bridge._resume_matching_antigravity_turn("Generate the campus visual assets.")
+        )
+
     def test_wait_returns_immediately_when_current_reply_has_response_actions(self):
         bridge = object.__new__(EditorBridge)
         bridge._editor = "antigravity"
@@ -622,7 +922,7 @@ class AntigravityCompletionGateTests(unittest.TestCase):
         bridge = object.__new__(EditorBridge)
         bridge._editor = "antigravity"
         bridge._completion_timeout = 60
-        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False, wait=lambda **_kwargs: False)
+        bridge._cancel_wait = SimpleNamespace(is_set=lambda: False)
         bridge._antigravity_wait_baseline = {"user_count": 0, "response_action_count": 0}
         bridge._find_editor_window = lambda: 1
         bridge._check_and_allow = lambda: False
@@ -664,11 +964,11 @@ class AntigravityCompletionGateTests(unittest.TestCase):
         self.assertFalse(can_advance)
         self.assertIn("stop control", reason)
 
-    def test_ready_response_controls_do_not_override_unfinished_background_work(self):
+    def test_idle_completed_turn_controls_override_stale_pending_narration(self):
         snapshot = {
             "user_count": 5,
             "agent_after_latest_user": True,
-            "status": "",
+            "status": "Worked for 6m",
             "response_text": "Still waiting for the background scan to finish.",
             "composer_available": True,
             "generation_active": False,
@@ -678,10 +978,10 @@ class AntigravityCompletionGateTests(unittest.TestCase):
 
         can_advance, reason = EditorBridge._antigravity_completion_gate(self.baseline, snapshot)
 
-        self.assertFalse(can_advance)
-        self.assertIn("unfinished background work", reason)
+        self.assertTrue(can_advance)
+        self.assertEqual(reason, "Antigravity response controls confirm completion")
 
-    def test_active_task_count_blocks_ready_response_controls(self):
+    def test_workspace_task_badge_does_not_block_completed_response(self):
         baseline = {"user_count": 4, "background_task_count": 2}
         snapshot = {
             "user_count": 5,
@@ -697,8 +997,39 @@ class AntigravityCompletionGateTests(unittest.TestCase):
 
         can_advance, reason = EditorBridge._antigravity_completion_gate(baseline, snapshot)
 
-        self.assertFalse(can_advance)
-        self.assertIn("task count", reason)
+        self.assertTrue(can_advance)
+        self.assertEqual(reason, "Antigravity response controls confirm completion")
+
+    def test_completed_asset_work_clears_stale_wait_updates_and_workspace_badge(self):
+        response = (
+            "Saved optimized campus-utilities-desk variants and am waiting for the updated "
+            "Open Graph share card and remaining 3 ambient video encodes (task-694) to complete. "
+            "I have finished wiring the ambient motion loops and updated Open Graph social preview tags. "
+            "Generated and encoded the final 3 ambient video loops. The verification suite is running "
+            "in the background; I will continue with verify:clean once it completes. npm run lint, "
+            "all tests, build, and verify:clean passed. Cloud Functions checks and tests passed. "
+            "Worked for 6m. 5/5 steps. Commit succeeded. Verify clean tree and commit history scan finished. "
+            "I have completed and committed the remaining visual assets and ambient video loops."
+        )
+        snapshot = {
+            "user_count": 5,
+            "agent_after_latest_user": True,
+            "status": "Worked for 6m",
+            "response_text": response,
+            "background_task_count": 29,
+            "composer_available": True,
+            "generation_active": False,
+            "response_actions_visible": True,
+            "send_button_ready": True,
+        }
+
+        can_advance, reason = EditorBridge._antigravity_completion_gate(
+            {"user_count": 4, "background_task_count": 14}, snapshot
+        )
+
+        self.assertFalse(EditorBridge._antigravity_reports_pending_work(response))
+        self.assertTrue(can_advance)
+        self.assertEqual(reason, "Antigravity response controls confirm completion")
 
     def test_completed_pending_work_allows_ready_response_controls(self):
         snapshot = {

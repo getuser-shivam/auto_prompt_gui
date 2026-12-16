@@ -13,6 +13,7 @@ import shutil
 import threading
 import uuid
 import re
+import unicodedata
 from pathlib import Path
 from typing import Optional, List, Dict, Callable, Tuple, Any
 from datetime import datetime
@@ -208,6 +209,8 @@ class EditorBridge:
         self._antigravity_message_input = None
         self._antigravity_expected_user_message_count = None
         self._antigravity_wait_baseline = None
+        self._antigravity_resume_mode = False
+        self._antigravity_last_submitted_prompt = None
         self._antigravity_target_lock = threading.RLock()
 
         # Auto-interact settings
@@ -236,12 +239,14 @@ class EditorBridge:
             return
         with self._antigravity_target_lock:
             self._antigravity_new_conversation_required = not resume
+            self._antigravity_resume_mode = bool(resume)
             if not resume:
                 self._antigravity_project_id = ""
                 self._antigravity_conversation_id = ""
                 self._antigravity_message_input = None
-            self._antigravity_expected_user_message_count = None
-            self._antigravity_wait_baseline = None
+                self._antigravity_expected_user_message_count = None
+                self._antigravity_wait_baseline = None
+                self._antigravity_last_submitted_prompt = None
 
     @property
     def visual_detector(self):
@@ -283,6 +288,9 @@ class EditorBridge:
                     self._antigravity_conversation_id = ""
                     self._antigravity_message_input = None
                     self._antigravity_expected_user_message_count = None
+                    self._antigravity_wait_baseline = None
+                    self._antigravity_resume_mode = False
+                    self._antigravity_last_submitted_prompt = None
             else:
                 with self._window_assignment_lock:
                     self._window_assignments.pop(self.browser_session_id, None)
@@ -396,6 +404,81 @@ class EditorBridge:
         with self._interaction_lock(hwnd):
             return self._send_and_wait_locked(prompt)
 
+    @staticmethod
+    def _normalize_antigravity_prompt(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", str(text or ""))
+        normalized = re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE)
+        return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+    def _resume_matching_antigravity_turn(self, prompt: str):
+        """Attach to a submitted matching turn on Resume instead of sending it twice."""
+        if self._editor != "antigravity" or not getattr(self, "_antigravity_resume_mode", False):
+            return None
+
+        wanted = self._normalize_antigravity_prompt(prompt)
+        if not wanted:
+            return None
+
+        previous_expected_count = getattr(
+            self, "_antigravity_expected_user_message_count", None
+        )
+        self._antigravity_expected_user_message_count = None
+        try:
+            # Resume must be allowed to reconnect to the current chat even
+            # when the submitted pending turn incremented its message count.
+            hwnd = self._ensure_antigravity_workflow_target()
+        except Exception:
+            self._antigravity_expected_user_message_count = previous_expected_count
+            raise
+        snapshot = self._antigravity_conversation_snapshot(hwnd)
+        if snapshot is None:
+            raise RuntimeError(
+                "Could not inspect Antigravity's current chat while resuming. "
+                "The prompt was not resent to avoid duplicating an in-progress step."
+            )
+
+        latest_user_text = self._normalize_antigravity_prompt(
+            snapshot.get("latest_user_text", "")
+        )
+        if latest_user_text != wanted:
+            return None
+
+        baseline = getattr(self, "_antigravity_wait_baseline", None)
+        try:
+            current_user_count = int(snapshot.get("user_count", 0))
+        except (TypeError, ValueError):
+            current_user_count = 0
+        try:
+            baseline_user_count = int(baseline.get("user_count", -1)) if isinstance(baseline, dict) else -1
+        except (TypeError, ValueError):
+            baseline_user_count = -1
+        try:
+            action_count = int(snapshot.get("response_action_count", 0))
+        except (TypeError, ValueError):
+            action_count = 0
+        if not isinstance(baseline, dict) or baseline_user_count >= current_user_count:
+            baseline = {
+                "user_count": max(0, current_user_count - 1),
+                "response_action_count": max(0, action_count - 3),
+                "background_task_count": snapshot.get("background_task_count"),
+            }
+        self._antigravity_wait_baseline = baseline
+        self._antigravity_expected_user_message_count = current_user_count
+        self._antigravity_last_submitted_prompt = prompt
+        self._log(
+            "Resume matched the pending step to the latest Antigravity message; "
+            "continuing its completion check without resending.",
+            "info",
+        )
+        self._emit_status(
+            "waiting",
+            "Found this step already submitted in Antigravity; checking its existing response without resending.",
+        )
+        return (
+            "♻️ Existing Antigravity prompt found; resumed its response without resending",
+            self._wait_for_completion(),
+        )
+
     def _send_and_wait_locked(self, prompt: str) -> str:
         """
         Convenience method for auto_interact: send and block until done.
@@ -486,29 +569,43 @@ class EditorBridge:
         retry_count = 0
         send_result = ""
         done = ""
+        resumed_result = None
 
-        while retry_count <= max_model_retries:
-            if self._cancel_wait.is_set():
-                return "⏹ Wait cancelled"
+        if self._editor == "antigravity" and getattr(self, "_antigravity_resume_mode", False):
+            try:
+                resumed_result = self._resume_matching_antigravity_turn(prompt)
+            except Exception as exc:
+                self._antigravity_resume_mode = False
+                message = f"Could not safely resume the existing Antigravity step: {exc}"
+                self._log(message, "error")
+                return f"error: {message}"
+            self._antigravity_resume_mode = False
+            if resumed_result is not None:
+                send_result, done = resumed_result
 
-            send_result = self._send_via_auto_interact(prompt, retrying_after_quota=retry_count > 0)
-            if self._cancel_wait.is_set():
-                return f"{send_result} → Workflow cancelled by user."
-            if self._editor == "google_ai_studio":
-                self._ai_studio_prompt_count += 1
+        if resumed_result is None:
+            while retry_count <= max_model_retries:
+                if self._cancel_wait.is_set():
+                    return "⏹ Wait cancelled"
 
-            self._emit_status("waiting", "Waiting for AI to finish...")
-            done = self._wait_for_completion()
-
-            if done == "retry_with_new_model":
-                retry_count += 1
-                self._emit_status("typing", f"🔄 Model rotated. Retrying prompt (attempt {retry_count}/{max_model_retries})...")
-                self._log(f"Quota exceeded: Auto-rotated model, retrying prompt ({retry_count}/{max_model_retries})...", "warning")
-                if self._cancel_wait.wait(timeout=1.5):
+                send_result = self._send_via_auto_interact(prompt, retrying_after_quota=retry_count > 0)
+                if self._cancel_wait.is_set():
                     return f"{send_result} → Workflow cancelled by user."
-                continue
+                if self._editor == "google_ai_studio":
+                    self._ai_studio_prompt_count += 1
 
-            break
+                self._emit_status("waiting", "Waiting for AI to finish...")
+                done = self._wait_for_completion()
+
+                if done == "retry_with_new_model":
+                    retry_count += 1
+                    self._emit_status("typing", f"🔄 Model rotated. Retrying prompt (attempt {retry_count}/{max_model_retries})...")
+                    self._log(f"Quota exceeded: Auto-rotated model, retrying prompt ({retry_count}/{max_model_retries})...", "warning")
+                    if self._cancel_wait.wait(timeout=1.5):
+                        return f"{send_result} → Workflow cancelled by user."
+                    continue
+
+                break
 
         if done == "cancelled":
             return f"{send_result} → ⏹ Wait cancelled"
@@ -518,6 +615,9 @@ class EditorBridge:
             return f"{send_result} → ❌ Quota exceeded on all available models"
         elif done and done.startswith("error:"):
             return f"{send_result} → ❌ {done}"
+
+        if done == "done" and self._editor == "antigravity":
+            self._antigravity_last_submitted_prompt = None
 
         # Step 3: Post-completion cooldown
         self._emit_status("cooldown", f"AI done. Cooling down {self._post_completion_delay}s...")
@@ -1307,11 +1407,10 @@ class EditorBridge:
                 entries.append({"kind": "response_action", "action": action_kind, "text": name})
                 continue
 
-            # Antigravity exposes the sidebar task counter as an accessible
-            # label/button (for example, "Background Tasks 3"). Keep this
-            # separate from transcript text so a newly spawned delegated task
-            # cannot be mistaken for a finished prompt just because the
-            # composer has become ready.
+            # Antigravity exposes a workspace-level task-list badge as an
+            # accessible label/button (for example, "Background Tasks 29").
+            # Keep it for diagnostics, but do not treat its persistent count
+            # as proof that this specific conversation is still running.
             if control_type in ("ButtonControl", "TextControl", "GroupControl"):
                 task_count_match = re.match(
                     r"^background\s+tasks?\s*(?:\((\d+)\)|[:\-–]?\s*(\d+))?\s*$",
@@ -1364,6 +1463,7 @@ class EditorBridge:
         if not user_indexes:
             return {
                 "user_count": 0,
+                "latest_user_text": "",
                 "agent_after_latest_user": False,
                 "status": "",
                 "response_text": "",
@@ -1376,6 +1476,18 @@ class EditorBridge:
             }
 
         latest_user_index = user_indexes[-1]
+        first_agent_after_latest_user = next(
+            (
+                i for i, item in enumerate(entries)
+                if i > latest_user_index and item["kind"] == "agent said"
+            ),
+            len(entries),
+        )
+        latest_user_text = " ".join(
+            item["text"]
+            for item in entries[latest_user_index + 1:first_agent_after_latest_user]
+            if item["kind"] == "response_text"
+        ).strip()
         agent_indexes = [
             i for i, item in enumerate(entries)
             if item["kind"] == "agent said" and i > latest_user_index
@@ -1383,6 +1495,7 @@ class EditorBridge:
         if not agent_indexes:
             return {
                 "user_count": len(user_indexes),
+                "latest_user_text": latest_user_text,
                 "agent_after_latest_user": False,
                 "status": "",
                 "response_text": "",
@@ -1418,6 +1531,7 @@ class EditorBridge:
         )
         return {
             "user_count": len(user_indexes),
+            "latest_user_text": latest_user_text,
             "agent_after_latest_user": True,
             "status": latest_status,
             "response_text": response_text,
@@ -1477,6 +1591,16 @@ class EditorBridge:
                 r"\b(?:passed|finished|completed|verified|succeeded|done)\b.{0,120}"
                 r"\b(?:tasks?|subtasks?|jobs?|process(?:es)?|background work)\b",
             ),
+            "assets": (
+                r"\b(?:assets?|images?|videos?|media|encodes?|loops?|screenshots?|"
+                r"previews?|icons?|manifests?|visuals?)\b.{0,180}"
+                r"\b(?:generated|rendered|encoded|created|optimized|updated|integrated|"
+                r"added|wired|verified|finished|completed|ready|committed|passed|succeeded)\b",
+                r"\b(?:generated|rendered|encoded|created|optimized|updated|integrated|"
+                r"added|wired|verified|finished|completed|ready|committed|passed|succeeded)\b"
+                r".{0,180}\b(?:assets?|images?|videos?|media|encodes?|loops?|"
+                r"screenshots?|previews?|icons?|manifests?|visuals?)\b",
+            ),
             "general": (
                 r"\b(?:all|full|remaining|entire)\s+(?:work|tasks?|steps?|checks?|"
                 r"verification|response)\b.{0,120}\b(?:passed|finished|completed|verified|done)\b",
@@ -1511,6 +1635,12 @@ class EditorBridge:
                 category = "history"
             elif re.search(r"\b(?:test(?:s)?|lint|build|verification|checks?)\b", pending_context):
                 category = "verification"
+            elif re.search(
+                r"\b(?:assets?|images?|videos?|media|encodes?|loops?|screenshots?|"
+                r"previews?|icons?|manifests?|visuals?)\b",
+                pending_context,
+            ):
+                category = "assets"
             elif re.search(r"\b(?:tasks?|subtasks?|jobs?|process(?:es)?|background work)\b", pending_context):
                 category = "task"
             else:
@@ -1592,30 +1722,26 @@ class EditorBridge:
             if total > 0 and current < total:
                 return False, "Antigravity reports unfinished background work; waiting before the next step"
 
-        baseline_task_count = baseline.get("background_task_count")
-        current_task_count = snapshot.get("background_task_count")
+        # The live turn controls and idle status are authoritative. Antigravity
+        # keeps progress narration in the transcript after delegated work has
+        # finished (for example, an earlier "waiting for ..." update followed
+        # by a final 5/5 summary). Once the stop control is gone, the response
+        # has a Worked-for marker, and its response actions/composer are ready,
+        # stale narration must not hold a workflow step open until timeout.
+        # An explicit incomplete plan above still blocks advancement.
         if (
-            isinstance(baseline_task_count, int)
-            and isinstance(current_task_count, int)
-            and current_task_count > baseline_task_count
+            has_duration_marker
+            and completion_ui_signal
+            and snapshot.get("composer_available")
         ):
-            return False, (
-                "Antigravity started background work for this step; "
-                f"waiting for the task count to return to {baseline_task_count}"
-            )
+            return True, "Antigravity response controls confirm completion"
 
-        # An unchanged/decreased task counter is not proof that Antigravity's
-        # current response is complete. It can report a delegated scan as
-        # pending after the sidebar counter has already returned to baseline.
-        # Explicit pending language in this turn must therefore block advance
-        # independently of the counter; otherwise the next workflow prompt can
-        # interrupt the prior step.
+        # Without a definitive idle UI state, current-turn pending language
+        # remains a reason to wait. The workspace-wide task badge is purposely
+        # ignored because it does not describe this response.
         if cls._antigravity_reports_pending_work(response):
             return False, "Antigravity reports unfinished background work; waiting before the next step"
 
-        # Copy/Like/Dislike and a ready composer can appear while delegated
-        # tasks are still running. Treat them as completion signals only after
-        # the live response text and task count show no unresolved work.
         if completion_ui_signal:
             return True, "Antigravity response controls confirm completion"
         if not has_duration_marker:
@@ -1761,33 +1887,65 @@ class EditorBridge:
             selected_project = (
                 current.get("selected_project") or current.get("project_breadcrumb", "")
             ).strip()
-            try:
-                link, project_id = self._find_antigravity_project_link(
-                    document,
-                    self._project_path.name,
-                    selected_project=selected_project,
-                )
-            except RuntimeError as route_error:
-                # If Antigravity is already open inside the exact mapped project,
-                # use its current project route and one explicit New Conversation
-                # control. The post-click wait still verifies a fresh chat and the
-                # same project before any prompt can be sent.
+            route_deadline = time.monotonic() + 12.0
+            route_error = None
+            route_wait_reported = False
+            while True:
+                if getattr(self, "_cancel_wait", None) is not None and self._cancel_wait.is_set():
+                    raise RuntimeError("Workflow cancelled before the Antigravity prompt was sent.")
+                try:
+                    link, project_id = self._find_antigravity_project_link(
+                        document,
+                        self._project_path.name,
+                        selected_project=selected_project,
+                    )
+                    break
+                except RuntimeError as exc:
+                    route_error = exc
+
+                # Account switching can temporarily leave the project sidebar
+                # empty while Antigravity refreshes its authenticated workspace.
+                # Re-read the live selected project and route instead of treating
+                # one incomplete accessibility snapshot as a permanent failure.
                 current_project_is_verified = (
                     selected_project.casefold() == expected_name
                     and bool(current.get("project_id"))
                     and current.get("message_input") is not None
                 )
-                if not current_project_is_verified:
-                    raise
-                try:
-                    link = self._find_antigravity_new_conversation_control(document)
-                except RuntimeError as action_error:
+                if current_project_is_verified:
+                    # If the current chat proves the exact project, its own
+                    # New Conversation action is a safe fallback. Fresh-chat
+                    # verification below still runs before any prompt is sent.
+                    try:
+                        link = self._find_antigravity_new_conversation_control(document)
+                    except RuntimeError as action_error:
+                        raise RuntimeError(
+                            f"Could not start a fresh chat for the verified project "
+                            f"'{self._project_path.name}': {action_error} "
+                            f"Project-route lookup also failed: {route_error} No prompt was sent."
+                        ) from action_error
+                    project_id = current["project_id"]
+                    break
+
+                if time.monotonic() >= route_deadline:
                     raise RuntimeError(
-                        f"Could not start a fresh chat for the verified project "
-                        f"'{self._project_path.name}': {action_error} "
-                        f"Project-route lookup also failed: {route_error} No prompt was sent."
-                    ) from action_error
-                project_id = current["project_id"]
+                        f"Antigravity did not expose the '{self._project_path.name}' project route "
+                        f"after refreshing its account/project list: {route_error} No prompt was sent."
+                    ) from route_error
+
+                if not route_wait_reported and getattr(self, "on_status_change", None):
+                    self._emit_status(
+                        "waiting",
+                        f"Waiting for Antigravity to finish loading the '{self._project_path.name}' project after its account refresh.",
+                    )
+                route_wait_reported = True
+                time.sleep(0.4)
+                document = self._antigravity_document(hwnd)
+                current = self._antigravity_page_state(hwnd)
+                selected_project = (
+                    current.get("selected_project") or current.get("project_breadcrumb", "")
+                ).strip()
+                previous_conversation_id = current.get("conversation_id", previous_conversation_id)
 
             try:
                 link.Click(waitTime=0.1)
@@ -1935,18 +2093,43 @@ class EditorBridge:
                     "Open the editor and its chat panel, then retry."
                 )
 
-        # Bring window to front
-        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        time.sleep(0.2)
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.5)
-        if int(user32.GetForegroundWindow() or 0) != int(hwnd):
+        # Bring the verified window to front. Windows can reject the first
+        # foreground request when Antigravity has just finished a response or
+        # rebuilt its Electron window after an account switch. Retry the same
+        # verified target before failing; no keyboard input is sent until this
+        # check succeeds.
+        focused = self._bring_window_to_foreground(hwnd, user32, attempts=4)
+
+        if not focused and self._editor == "antigravity":
+            # The original handle may have been replaced by Electron. Re-find
+            # only a window that still maps to this workflow's project, then
+            # retry the foreground check once more.
+            refreshed_hwnd = self._find_editor_window()
+            if refreshed_hwnd and int(refreshed_hwnd) != int(hwnd):
+                hwnd = refreshed_hwnd
+                focused = self._bring_window_to_foreground(hwnd, user32, attempts=3)
+
+        composer_focused = False
+        if self._editor == "antigravity":
+            # UIA SetFocus can activate an Electron child even when Windows
+            # rejects SetForegroundWindow (common after Antigravity account
+            # or window changes). It is safe to proceed only after verifying
+            # both the top-level window and the composer focus.
+            composer_focused = self._focus_antigravity_message_input(hwnd, user32)
+            focused = focused or composer_focused
+
+        if not focused:
             raise RuntimeError(
                 f"Could not focus the {editor_config['display']} window; the prompt was not sent."
             )
 
         if self._editor == "antigravity":
-            self._focus_antigravity_message_input()
+            if not composer_focused:
+                composer_focused = self._focus_antigravity_message_input(hwnd, user32)
+            if not composer_focused:
+                raise RuntimeError(
+                    "Could not focus Antigravity's verified message input; the prompt was not sent."
+                )
         else:
             # Step A: Clear transient menus and selections.
             for _ in range(3):
@@ -2000,40 +2183,62 @@ class EditorBridge:
         # 5. Press Enter to submit
         self._press_key("enter")
         time.sleep(0.3)
+        if self._editor == "antigravity":
+            self._antigravity_last_submitted_prompt = prompt
 
         return f"✅ Prompt submitted to {editor_config['display']} ({len(prompt)} chars)"
 
-    def _focus_antigravity_message_input(self) -> None:
-        """Focus the previously verified composer, retrying around Electron UIA COM blips."""
+    @staticmethod
+    def _bring_window_to_foreground(hwnd, user32, *, attempts: int = 4) -> bool:
+        """Retry foreground activation around Windows/Electron focus races."""
+        for attempt in range(max(1, int(attempts))):
+            # SW_MAXIMIZE alone is not reliable for a minimized Electron
+            # window. Restore it first, then maximize and request foreground.
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            except Exception:
+                pass
+            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            try:
+                user32.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.25 + (attempt * 0.2))
+            if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+                return True
+        return False
+
+    def _focus_antigravity_message_input(self, hwnd=None, user32=None) -> bool:
+        """Focus the verified composer and confirm it belongs to the active window."""
         control = getattr(self, "_antigravity_message_input", None)
         if control is None:
-            raise RuntimeError("Antigravity's verified message input is unavailable; the prompt was not sent.")
+            return False
 
-        last_error = None
-        for attempt in range(2):
+        for _attempt in range(4):
             try:
                 control.SetFocus()
-                return
-            except Exception as exc:
-                last_error = exc
-                if attempt == 0:
-                    time.sleep(0.12)
+            except Exception:
+                pass
+            time.sleep(0.15)
 
-        # Electron may reject UIA SetFocus while refreshing accessibility
-        # events. Click the same verified input using its UIA bounds instead of
-        # failing the step or sending keystrokes to an unknown control.
-        try:
-            rect = control.BoundingRectangle
-            if rect and rect.width > 1 and rect.height > 1:
-                import pyautogui
-                pyautogui.click(rect.left + rect.width / 2, rect.top + rect.height / 2)
-                time.sleep(0.12)
-                return
-        except Exception as exc:
-            last_error = exc
-        raise RuntimeError(
-            f"Could not focus Antigravity's verified message input: {last_error}. The prompt was not sent."
-        ) from last_error
+            try:
+                active_window = int(user32.GetForegroundWindow() or 0) if user32 else 0
+                if hwnd is not None and active_window != int(hwnd):
+                    continue
+                # Some UIA providers expose HasKeyboardFocus; when available,
+                # require it. If the provider omits/throws for this property,
+                # the verified top-level foreground check remains mandatory.
+                try:
+                    has_keyboard_focus = bool(control.HasKeyboardFocus)
+                except Exception:
+                    has_keyboard_focus = None
+                if has_keyboard_focus is not False:
+                    return True
+            except Exception:
+                continue
+        return False
 
     def detect_browser_url(self, hwnd=None) -> Optional[str]:
         """Detect the active URL from the browser window using UIA or window properties."""
