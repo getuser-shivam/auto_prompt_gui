@@ -1168,11 +1168,10 @@ foreach ($root in $roots) {
 
     @staticmethod
     def _has_new_finished_response(state: Dict[str, Any], submission: Dict[str, Any]) -> bool:
-        """Completion requires a new Studio response's finished status, not just a changed chat."""
+        """Completion requires a new finished turn and no live generation control."""
         if (
             state.get("is_generating")
             or state.get("has_stop_btn")
-            or not state.get("has_send_btn")
             or not state.get("is_finished")
         ):
             return False

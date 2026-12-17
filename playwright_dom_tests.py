@@ -235,6 +235,32 @@ class PlaywrightDomTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_finished_turn_does_not_require_composer_dom_to_be_detected(self):
+        # The live Build page can expose the turn header while the composer is
+        # inside a shadow root, so the fast DOM probe may have no Send control.
+        finished = {
+            "status_text": "Gemini 4 Hydrogen Ran for 57s",
+            "turn_header_count": 11,
+            "is_generating": False,
+            "is_finished": True,
+            "has_send_btn": False,
+            "has_stop_btn": False,
+        }
+        baseline = {
+            "baseline_status": "Gemini 4 Hydrogen Ran for 2m 45s",
+            "baseline_turn_count": 10,
+        }
+        self.assertTrue(PlaywrightBrowserManager._has_new_finished_response(finished, baseline))
+
+        # A prior completed response is still not enough to advance.
+        stale = dict(finished, status_text=baseline["baseline_status"], turn_header_count=10)
+        self.assertFalse(PlaywrightBrowserManager._has_new_finished_response(stale, baseline))
+
+        # A live Stop control always blocks advancement, even if the status text
+        # briefly reports the previous response as complete during a rerender.
+        active = dict(finished, has_stop_btn=True)
+        self.assertFalse(PlaywrightBrowserManager._has_new_finished_response(active, baseline))
+
     def test_canceled_turn_and_task_timeout_are_detected_as_terminal(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
