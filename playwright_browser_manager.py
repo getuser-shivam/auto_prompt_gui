@@ -1088,10 +1088,10 @@ foreach ($root in $roots) {
         return None, ""
 
     @staticmethod
-    def _visible_send_button(page, input_locator):
-        """Find Send in the selected composer without enumerating page-wide controls."""
+    def _visible_send_button(page, input_locator, *, require_enabled: bool = True):
+        """Find the visible Send control; submission requires it enabled, status does not."""
         try:
-            candidate = input_locator.evaluate_handle("""input => {
+            candidate = input_locator.evaluate_handle("""(input, requireEnabled) => {
               const composerSelector = 'form, [role="form"], ms-prompt-input, ms-autosize-textarea, '
                 + '[data-testid*="composer" i], [data-testid*="prompt" i], '
                 + '[class*="composer" i], [class*="prompt-input" i], [class*="input-container" i]';
@@ -1113,20 +1113,22 @@ foreach ($root in $roots) {
                     || ['send', 'send message', 'submit'].includes(text)
                     || /(^|\\s)arrow_upward(?:_alt)?($|\\s)/.test(icon);
                   const rect = btn.getBoundingClientRect();
-                  if (send && !btn.disabled && rect.width > 0 && rect.height > 0) return btn;
+                  if (send && (!requireEnabled || !btn.disabled) && rect.width > 0 && rect.height > 0) return btn;
                 }
                 if (semantic) return null;
               }
               return null;
-            }""", timeout=750)
+            }""", bool(require_enabled), timeout=750)
             return candidate.as_element()
         except Exception:
             return None
 
     @staticmethod
     def _has_visible_send_button(page, input_locator) -> bool:
-        """Check for Send within the prompt composer without walking page buttons."""
-        return PlaywrightBrowserManager._visible_send_button(page, input_locator) is not None
+        """Check for a visible Send control, even if empty-composer state disables it."""
+        return PlaywrightBrowserManager._visible_send_button(
+            page, input_locator, require_enabled=False
+        ) is not None
 
     @staticmethod
     def _has_visible_stop_button(page, input_locator) -> bool:
@@ -1828,7 +1830,7 @@ foreach ($root in $roots) {
           let hasStop = false;
           if (composer) {
             for (const button of composer.querySelectorAll('button, [role="button"]')) {
-              if (!visible(button) || button.disabled) continue;
+              if (!visible(button)) continue;
               const label = (button.getAttribute('aria-label') || button.title || '').trim().toLowerCase();
               const text = (button.innerText || button.textContent || '').trim().toLowerCase();
               const icons = Array.from(button.querySelectorAll(
@@ -1838,8 +1840,8 @@ foreach ($root in $roots) {
               const values = `${label} ${text} ${icons}`;
               if (/^(send|send message|submit|submit prompt)$/.test(label)
                 || /(^|\\s)arrow_upward(?:_alt)?($|\\s)/.test(values)) hasSend = true;
-              if (/^(stop|stop generation|stop generating(?: response)?|stop response)$/.test(label)
-                || /(^|\\s)(stop|stop_circle|stop_circle_filled|stop_circle_outline)($|\\s)/.test(values)) hasStop = true;
+              if (!button.disabled && (/^(stop|stop generation|stop generating(?: response)?|stop response)$/.test(label)
+                || /(^|\\s)(stop|stop_circle|stop_circle_filled|stop_circle_outline)($|\\s)/.test(values))) hasStop = true;
             }
           }
 

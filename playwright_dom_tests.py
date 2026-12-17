@@ -197,6 +197,44 @@ class PlaywrightDomTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_disabled_empty_composer_send_control_confirms_finished_response(self):
+        """Studio disables Send after a completed turn when the composer is empty."""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''
+                    <div class="turn-header" role="heading">Gemini 4 Hydrogen • Ran for 36m 9s</div>
+                    <div class="input-container">
+                      <textarea placeholder="Make changes, ask for anything"></textarea>
+                      <button aria-label="Send" disabled><span>arrow_upward</span></button>
+                    </div>
+                    <button aria-label="Copy response">Copy</button>
+                    <button aria-label="Good response">Like</button>
+                    <button aria-label="Bad response">Dislike</button>
+                ''')
+
+                state = PlaywrightBrowserManager._inspect_page(page)
+                fast_state = PlaywrightBrowserManager._inspect_generation_state(page)
+                baseline = {
+                    "baseline_status": "Gemini 4 Hydrogen • Ran for 12s",
+                    "baseline_turn_count": 4,
+                }
+
+                self.assertTrue(state["is_finished"])
+                self.assertTrue(state["has_send_btn"])
+                self.assertTrue(fast_state["is_finished"])
+                self.assertTrue(fast_state["has_send_btn"])
+                self.assertFalse(fast_state["has_stop_btn"])
+                self.assertTrue(PlaywrightBrowserManager._has_new_finished_response(fast_state, baseline))
+                # A disabled Send is a completion/readiness signal only; it must
+                # never be returned to send_prompt as a clickable submission target.
+                self.assertIsNone(
+                    PlaywrightBrowserManager._visible_send_button(page, page.locator("textarea"))
+                )
+            finally:
+                browser.close()
+
     def test_canceled_turn_and_task_timeout_are_detected_as_terminal(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
