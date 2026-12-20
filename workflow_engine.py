@@ -165,6 +165,8 @@ class WorkflowEngine:
 
         # Auto-interact mode: send AND wait for AI completion
         self.send_and_wait_fn: Optional[Callable[[str], str]] = None
+        self.step_execute_fn = None
+        self.on_repeat_start = None
 
         self.on_loop_wait: Optional[Callable[[float], None]] = None
 
@@ -371,7 +373,9 @@ class WorkflowEngine:
 
                     try:
                         self.total_steps_executed += 1
-                        if self.send_and_wait_fn:
+                        if self.step_execute_fn:
+                            result = self.step_execute_fn(step, resolved_prompt)
+                        elif self.send_and_wait_fn:
                             result = self.send_and_wait_fn(resolved_prompt)
                         elif self.send_prompt_fn:
                             result = self.send_prompt_fn(resolved_prompt)
@@ -509,7 +513,7 @@ class WorkflowEngine:
 
                     # When smart completion (send_and_wait_fn) is active, prompt completion is dynamically detected!
                     # Legacy blind delays (> 10s like 600s/700s) must NOT delay execution.
-                    if self.send_and_wait_fn and delay and delay > 10.0:
+                    if (self.send_and_wait_fn or self.step_execute_fn) and delay and delay > 10.0:
                         logger.info(f"Smart completion active: bypassing blind {delay}s delay to start next step without wasting time.")
                         delay = 0.0
 
@@ -564,6 +568,9 @@ class WorkflowEngine:
                 
                 if self._cancel_requested or not self.loop_mode:
                     break
+
+                if self.on_repeat_start:
+                    self.on_repeat_start()
 
             except Exception as e:
                 logger.error(f"Workflow execution error: {e}")

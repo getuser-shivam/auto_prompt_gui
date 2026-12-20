@@ -24,6 +24,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from workflow_engine import WorkflowEngine, Workflow, WorkflowStep
 from editor_bridge import EditorBridge
+from media_workflow import (
+    GEMINI_HOME, YOUTUBE_HOME, MEDIA_EDITORS, default_output, media_url, infer_media_step,
+)
 from ai_chatbot import AIChatbot
 from git_sync import GitSyncError, inspect_git_project, safe_remote_display, sync_git_project
 try:
@@ -543,10 +546,11 @@ class AutoPromptGUI:
         self._browse_btn.pack(side=tk.LEFT, padx=(0, 4))
 
         self._studio_url_row = tk.Frame(config_bar, bg=COLORS["bg_card"])
-        tk.Label(
+        self._studio_url_label = tk.Label(
             self._studio_url_row, text="Studio URL", font=("Segoe UI", 9),
             bg=COLORS["bg_card"], fg=COLORS["text_dim"],
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        )
+        self._studio_url_label.pack(side=tk.LEFT, padx=(0, 6))
         self._studio_url_var = tk.StringVar(value=STUDIO_HOME)
         self._studio_url_entry = tk.Entry(
             self._studio_url_row, textvariable=self._studio_url_var,
@@ -563,6 +567,51 @@ class AutoPromptGUI:
         )
         self._save_studio_url_btn.pack(side=tk.LEFT)
         self._editor_options_row = options_row
+
+        self._media_frame = tk.Frame(config_bar, bg=COLORS["bg_card"])
+        self._media_youtube_var = tk.StringVar(value=YOUTUBE_HOME)
+        self._media_output_var = tk.StringVar()
+        self._media_model_var = tk.StringVar(value="Current")
+        # Chrome's signed-in profile is the supported media session.  It is
+        # attached through chrome://inspect rather than a disposable runner
+        # profile so Gemini and YouTube keep the user's existing accounts.
+        self._media_browser_var = tk.StringVar(value="Chrome")
+        self._media_audience_var = tk.StringVar(value="Select")
+        media_row = tk.Frame(self._media_frame, bg=COLORS["bg_card"])
+        self._media_youtube_row = media_row
+        media_row.pack(fill=tk.X)
+        tk.Label(media_row, text="YouTube Studio URL", bg=COLORS["bg_card"],
+                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(0, 5))
+        tk.Entry(media_row, textvariable=self._media_youtube_var, bg=COLORS["bg_input"],
+                 fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat").pack(
+                     side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
+        tk.Button(media_row, text="Open YouTube Studio", command=lambda: self._open_media("youtube"),
+                  bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat").pack(side=tk.LEFT, padx=4)
+        media_options = tk.Frame(self._media_frame, bg=COLORS["bg_card"])
+        self._media_options_row = media_options
+        media_options.pack(fill=tk.X, pady=3)
+        tk.Label(media_options, text="Output folder", bg=COLORS["bg_card"],
+                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=(0, 5))
+        tk.Entry(media_options, textvariable=self._media_output_var, bg=COLORS["bg_input"],
+                 fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat").pack(
+                     side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
+        tk.Label(media_options, text="Browser", bg=COLORS["bg_card"],
+                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
+        ttk.Combobox(media_options, textvariable=self._media_browser_var,
+                     values=("Chrome", "Edge"), state="readonly", width=8).pack(side=tk.LEFT)
+        self._media_model_frame = tk.Frame(media_options, bg=COLORS["bg_card"])
+        self._media_model_frame.pack(side=tk.LEFT)
+        tk.Label(self._media_model_frame, text="Model", bg=COLORS["bg_card"],
+                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
+        ttk.Combobox(self._media_model_frame, textvariable=self._media_model_var,
+                     values=("Current", "Neon", "Helium"), width=9).pack(side=tk.LEFT)
+        tk.Label(media_options, text="Audience", bg=COLORS["bg_card"],
+                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
+        ttk.Combobox(media_options, textvariable=self._media_audience_var,
+                     values=("Select", "made for kids", "not made for kids"),
+                     state="readonly", width=17).pack(side=tk.LEFT)
+        tk.Button(media_options, text="Save settings", command=self._save_media_settings,
+                  bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat").pack(side=tk.LEFT, padx=4)
 
         self._open_url_btn = tk.Button(
             self._target_frame, text="🌐 Connect / Open Studio", font=("Segoe UI", 8, "bold"),
@@ -1231,6 +1280,11 @@ class AutoPromptGUI:
                     self._workflow_target_settings.setdefault(name, {})["browser_url"] = studio_url
                 self._project_var.set(self._default_project_path)
             self._studio_url_var.set(studio_url)
+            self._media_youtube_var.set(target.get("youtube_url", YOUTUBE_HOME))
+            self._media_output_var.set(target.get("media_output", ""))
+            self._media_model_var.set(target.get("media_model", "Current"))
+            self._media_browser_var.set(target.get("media_browser", "Chrome"))
+            self._media_audience_var.set(target.get("media_audience", "Select"))
             self._on_editor_change()
             self.bridge.mode = self._mode_var.get()
             existing_engine = self.engines.get(name)
@@ -1256,10 +1310,22 @@ class AutoPromptGUI:
         entry["editor"] = editor_key
         entry["mode"] = self._normalize_mode(self._mode_var.get())
         entry["project_path"] = self._project_var.get()
+        if editor_key in MEDIA_EDITORS:
+            entry.update(
+                browser_url=self._studio_url_var.get().strip(),
+                youtube_url=self._media_youtube_var.get().strip(),
+                media_output=self._media_output_var.get().strip(),
+                media_model=self._media_model_var.get().strip(),
+                media_browser=self._media_browser_var.get(),
+                media_audience=self._media_audience_var.get(),
+            )
         self._workflow_target_settings[wf_name] = entry
 
     def _studio_url_for_workflow(self, wf_name: str) -> str:
         target = self._workflow_target_settings.get(wf_name, {})
+        editor = self._normalize_editor_key(target.get("editor", self._default_editor_key))
+        if editor in MEDIA_EDITORS:
+            return target.get("browser_url") or (GEMINI_HOME if editor == "gemini" else YOUTUBE_HOME)
         # Earlier versions sometimes saved the Studio address in the folder field.
         legacy_path = target.get("project_path", "")
         if not isinstance(legacy_path, str) or not legacy_path.startswith(STUDIO_HOME):
@@ -1274,6 +1340,8 @@ class AutoPromptGUI:
             return None
 
         wf_name = self._active_workflow.name
+        if self._get_selected_editor_key() in MEDIA_EDITORS:
+            return self._save_media_settings()
         if self._studio_target_busy(wf_name):
             return None
         if not get_playwright_manager:
@@ -1302,6 +1370,62 @@ class AutoPromptGUI:
             self._log(f"[{wf_name}] Studio URL saved. Click Connect / Open Studio to open it.", "success")
             self._start_connection_monitor()
         return url
+
+    def _save_media_settings(self):
+        if not self._active_workflow:
+            return None
+        editor = self._get_selected_editor_key()
+        try:
+            primary = media_url(self._studio_url_var.get(), "gemini" if editor == "gemini" else "youtube")
+            youtube = media_url(self._media_youtube_var.get(), "youtube") if editor == "gemini" else primary
+        except ValueError as exc:
+            messagebox.showerror("Invalid media URL", str(exc))
+            return None
+        self._studio_url_var.set(primary)
+        if editor == "youtube_studio":
+            self._media_youtube_var.set(primary)
+        self._media_youtube_var.set(youtube)
+        wf_name = self._active_workflow.name
+        self._capture_workflow_target(wf_name)
+        if not self._save_settings():
+            return None
+        self._log(f"[{wf_name}] Media settings saved.", "info")
+        return primary
+
+    def _configure_media_bridge(self, bridge, wf_name):
+        editor = self._get_selected_editor_key()
+        primary = self._studio_url_var.get().strip()
+        youtube = self._media_youtube_var.get().strip() if editor == "gemini" else primary
+        return bridge.configure_media(
+            gemini=primary if editor == "gemini" else GEMINI_HOME,
+            youtube=youtube,
+            output=self._media_output_var.get().strip() or str(default_output(wf_name)),
+            model="" if self._media_model_var.get() == "Current" else self._media_model_var.get(),
+            browser=self._media_browser_var.get(),
+            audience=self._media_audience_var.get(),
+        )
+
+    def _open_media(self, service):
+        if not self._active_workflow:
+            return
+        if self._get_engine(self._active_workflow.name).is_running:
+            self._log("Stop or finish the workflow before changing its media connection.", "warning")
+            return
+        if self._save_media_settings() is None:
+            return
+        wf_name = self._active_workflow.name
+        try:
+            media = self._configure_media_bridge(self._get_bridge(wf_name), wf_name)
+        except ValueError as exc:
+            self._log(str(exc), "error")
+            return
+        def connect():
+            try:
+                detail = media.connect(service)
+                self.root.after(0, self._log, f"[{wf_name}] {detail}", "info")
+            except Exception as exc:
+                self.root.after(0, self._log, f"[{wf_name}] Media connection failed: {exc}", "error")
+        threading.Thread(target=connect, daemon=True).start()
 
     def _show_unhide_dialog(self):
         if not self.hidden_workflows:
@@ -2017,7 +2141,7 @@ class AutoPromptGUI:
     @staticmethod
     def _bind_workflow_project_target(bridge, workflow, editor_key, project_path):
         """Bind the selected workflow bridge and prompt variables to one target."""
-        if editor_key == "google_ai_studio":
+        if editor_key == "google_ai_studio" or editor_key in MEDIA_EDITORS:
             bridge.project_path = Path.cwd()
             bridge.use_autopilot_context = False
             workflow.variables["project_path"] = "this workspace"
@@ -2063,6 +2187,20 @@ class AutoPromptGUI:
         editor_key = self._get_selected_editor_key()
         bridge = self._get_bridge(wf_name)
         bridge.editor = editor_key
+        if editor_key in MEDIA_EDITORS:
+            if self._save_media_settings() is None:
+                return
+            if (editor_key == "gemini"
+                    and any(s.enabled and infer_media_step(s.prompt) == "video" for s in self._active_workflow.steps)
+                    and self._media_audience_var.get() not in ("made for kids", "not made for kids")):
+                messagebox.showwarning("YouTube audience", "Set the audience once for this workflow before creating and uploading the video.")
+                return
+            try:
+                self._configure_media_bridge(bridge, wf_name)
+            except ValueError as exc:
+                messagebox.showerror("Media settings", str(exc))
+                return
+            self._mode_var.set("auto_interact")
         if editor_key == "google_ai_studio" and self._studio_target_busy(wf_name):
             return
 
@@ -2096,7 +2234,7 @@ class AutoPromptGUI:
                 return
 
         selected_project_path = None
-        if editor_key != "google_ai_studio":
+        if editor_key != "google_ai_studio" and editor_key not in MEDIA_EDITORS:
             try:
                 configured_project_path = self._project_var.get().strip()
                 if not configured_project_path:
@@ -2135,7 +2273,13 @@ class AutoPromptGUI:
         # Multi-step workflows submit the authored step verbatim and wait for
         # its response before advancing. Do not prepend README/Git context.
         self._configure_workflow_context(bridge, editor_key)
-        engine.auto_retry_failed_steps = editor_key not in ("google_ai_studio", "antigravity")
+        engine.auto_retry_failed_steps = editor_key not in ("google_ai_studio", "antigravity", *MEDIA_EDITORS)
+        last_media_step = next((s for s in reversed(self._active_workflow.steps) if s.enabled), None)
+        engine.step_execute_fn = (
+            (lambda step, prompt: bridge.execute_media_step(step, prompt, final=step is last_media_step))
+            if editor_key in MEDIA_EDITORS else None
+        )
+        engine.on_repeat_start = bridge._media_workflow.begin if editor_key in MEDIA_EDITORS else None
         if editor_key == "google_ai_studio":
             self._log("AI Studio uses DOM-only input and completion checks; page errors stop the step without OCR or blind retries.", "info")
         elif editor_key == "antigravity":
@@ -2158,7 +2302,11 @@ class AutoPromptGUI:
         self._log(f"  Editor: {bridge.editor_display_name}  |  Mode: {bridge.mode}", "dim")
 
         # Wire up the correct send function based on mode
-        if bridge.mode == "auto_interact":
+        if editor_key in MEDIA_EDITORS:
+            engine.send_and_wait_fn = None
+            engine.send_prompt_fn = None
+            self._log("Media workflow waits for each action. Uploads are saved privately.", "info")
+        elif bridge.mode == "auto_interact":
             if bridge.editor == "clipboard":
                 # Special Case: Clipboard target + Auto-Interaction = Internal AI
                 if not self.chatbot.is_ready:
@@ -2367,6 +2515,15 @@ class AutoPromptGUI:
 
     def _on_editor_change(self, event=None):
         editor_key = self._get_selected_editor_key()
+        previous_editor = self.bridge.editor
+        if event is not None and previous_editor != editor_key and hasattr(self, "_studio_url_var"):
+            if editor_key in MEDIA_EDITORS:
+                self._studio_url_var.set(GEMINI_HOME if editor_key == "gemini" else YOUTUBE_HOME)
+            elif editor_key == "google_ai_studio":
+                try:
+                    normalize_ai_studio_url(self._studio_url_var.get())
+                except (ValueError, TypeError):
+                    self._studio_url_var.set(STUDIO_HOME)
         self.bridge.editor = editor_key
         # Keep the workflow-scoped bridge used by the browser monitor and engine
         # in sync with the visible editor selection. The legacy bridge alone is
@@ -2390,13 +2547,15 @@ class AutoPromptGUI:
         self._update_project_ui_labels()
         
         # If AI Studio is selected, default mode should be auto_interact (or terminal/browser)
-        if editor_key == "google_ai_studio":
+        if editor_key == "google_ai_studio" or editor_key in MEDIA_EDITORS:
             if self._mode_var.get() != "auto_interact":
                 self._mode_var.set("auto_interact")
                 self._on_mode_change()
         self._update_workflow_option_availability()
         self._update_ui_state()
         self._save_settings()
+        if event is not None:
+            self._render_steps()
 
     def _on_refresh_step_toggle(self):
         # Keep legacy settings compatible, but never reload the Studio chat
@@ -2478,7 +2637,27 @@ class AutoPromptGUI:
         """Update the Project Path / Cloud Target controls based on editor type"""
         editor_key = self._get_selected_editor_key()
         
-        if editor_key == "google_ai_studio":
+        self._media_frame.pack_forget()
+        self._studio_url_label.config(text="Studio URL")
+        if editor_key in MEDIA_EDITORS:
+            for widget in (self._project_label, self._project_entry, self._browse_btn,
+                           self._github_row, self._republish_btn, self._browser_usage_label,
+                           self._refresh_step_cb, self._auto_rotate_cb, self._auto_republish_cb):
+                widget.pack_forget()
+            self._stop_connection_monitor()
+            self._studio_url_label.config(text="Gemini URL" if editor_key == "gemini" else "YouTube Studio URL")
+            self._studio_url_row.pack(fill=tk.X, padx=10, pady=(4, 1), before=self._editor_options_row)
+            self._media_frame.pack(fill=tk.X, padx=10, pady=3, before=self._editor_options_row)
+            if editor_key == "gemini":
+                self._media_youtube_row.pack(fill=tk.X, before=self._media_options_row)
+                self._media_model_frame.pack(side=tk.LEFT)
+            else:
+                self._media_youtube_row.pack_forget()
+                self._media_model_frame.pack_forget()
+            self._open_url_btn.config(text="Connect / Open Media", fg=COLORS["cyan"])
+            self._open_url_btn.pack(side=tk.LEFT, padx=(0, 6))
+            self._use_ocr_cb.pack_forget()
+        elif editor_key == "google_ai_studio":
             # For Google AI Studio: Cloud-based web editor, NO local folder input needed or checked
             if hasattr(self, "_project_label"):
                 self._project_label.pack_forget()
@@ -2551,7 +2730,7 @@ class AutoPromptGUI:
         project_exists = project_path.is_dir()
         unavailable = (
             not wf_name
-            or self._get_selected_editor_key() == "google_ai_studio"
+            or self._get_selected_editor_key() in ("google_ai_studio", *MEDIA_EDITORS)
             or self._git_operation_active
             or bool(engine and engine.is_running)
             or not project_exists
@@ -2701,6 +2880,9 @@ class AutoPromptGUI:
 
     def _open_project_url(self):
         """Save the visible URL and open it in this workflow's browser session."""
+        if self._get_selected_editor_key() in MEDIA_EDITORS:
+            self._open_media("gemini" if self._get_selected_editor_key() == "gemini" else "youtube")
+            return
         url = self._save_studio_url(for_connect=True)
         if url is None:
             return
@@ -3494,7 +3676,7 @@ class AutoPromptGUI:
         editor_key = self._get_selected_editor_key()
         return (
             self._normalize_mode(self._mode_var.get()) == "auto_interact"
-            and editor_key not in ("antigravity", "google_ai_studio", "clipboard")
+            and editor_key not in ("antigravity", "google_ai_studio", "clipboard", *MEDIA_EDITORS)
         )
 
     def _update_workflow_option_availability(self):

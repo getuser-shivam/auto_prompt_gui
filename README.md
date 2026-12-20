@@ -1,5 +1,54 @@
 # MyCircle Automation Suite
 
+## Gemini and YouTube Studio media workflows
+
+Select **Gemini** in the editor list for a complete production workflow. Use
+**YouTube Studio** for a workflow that uploads an existing media package.
+These editors attach to the signed-in Chrome or Edge session you select; they do
+not create an isolated Google profile. Install the dependencies with
+`py -3 -m pip install -r requirements.txt` and make sure the selected browser is
+already signed in.
+
+For Gemini, enter the chat URL and open it with **Connect / Open Media**. In
+Chrome 144+, first enable `chrome://inspect/#remote-debugging`; approve the
+browser's one-time **Allow remote debugging** prompt when the Runner connects.
+Use **Open YouTube Studio** to verify the intended channel. Set the Studio URL
+to `https://studio.youtube.com/channel/UC…` for that channel, then select the
+appropriate audience. The model field accepts the model name displayed in
+Gemini. **Current** leaves the existing selection unchanged.
+
+Write the instructions directly in the steps. For example
+
+1. Create a script for a new video.
+2. Create the images for the script.
+3. Create the video from the script and images.
+
+The Runner detects the requested output, waits for generated media, downloads
+the images and video, and requests missing thumbnail and upload metadata.
+After the final step it uploads the finished package privately. Video generation
+can take up to 60 minutes before the Runner times out. Instructions with unusual
+wording may need a clear creation verb and output name.
+
+The Runner waits for a response before advancing. Downloads are awaited through
+the browser download event and saved under `Downloads/Gemini/<workflow>/<run>`
+by default. The output folder can be changed. Each run includes a manifest and
+`metadata.json`. Thumbnail images are converted to a 1280 × 720 JPEG below
+2 MB. To upload an existing package with YouTube Studio, enter its folder in
+the step. It must contain one video, `thumbnail.jpg` or `thumbnail.png`, and
+`metadata.json`. The metadata file needs `title` and `description` strings
+and can include a `tags` array.
+
+Uploads are saved as **Private**. Review processing and publish from YouTube
+Studio when ready. If an upload or prompt is interrupted, review the active
+browser tab before retrying. The manifest prevents an automatic duplicate
+upload or resubmission of an unresolved prompt. Gemini model availability,
+video generation and downloads depend on the signed-in account and current
+interface. The Runner cannot assemble multiple clips into a longer video.
+
+Run the isolated lifecycle tests with
+`py -3 -m unittest media_workflow_tests -v`. They use local simulated pages
+and do not upload to YouTube or generate content in Gemini.
+
 A comprehensive Python automation suite for the MyCircle Flutter project, providing automated analysis, development, GitHub operations, and Windsurf AI integration.
 
 ## 🚀 Features

@@ -353,6 +353,12 @@ class PlaywrightBrowserManager:
         return local_app_data / "Google" / "Chrome" / "User Data"
 
     @staticmethod
+    def _edge_user_data_dir() -> Path:
+        """Return the normal Edge profile root for chrome://inspect detection."""
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        return local_app_data / "Microsoft" / "Edge" / "User Data"
+
+    @staticmethod
     def _managed_chrome_profile() -> Path:
         """Return the persistent Chrome profile used by this runner."""
         return Path.home() / ".ai_studio_chrome_profile"
@@ -514,6 +520,14 @@ foreach ($root in $roots) {
         """Discover a browser-level CDP websocket over loopback, without proxy or redirects."""
         if not 1 <= port <= 65535:
             raise ValueError("DevTools port must be between 1 and 65535.")
+        # Chrome 144+ remote debugging enabled from chrome://inspect writes a
+        # DevToolsActivePort file but deliberately returns 404 for /json/version.
+        # In that sanctioned mode the file is the authoritative websocket
+        # endpoint; do not probe the legacy HTTP discovery endpoint first.
+        if expected_path:
+            if not re.fullmatch(r"/devtools/browser/[0-9a-fA-F-]+", expected_path):
+                raise RuntimeError(f"Port {port} did not return a matching local Chrome DevTools endpoint.")
+            return f"ws://127.0.0.1:{port}{expected_path}"
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
         try:
             connection.request("GET", "/json/version")
@@ -554,16 +568,21 @@ foreach ($root in $roots) {
 
     def _attach_browser(self, w: PlaywrightWorker, port: int, endpoint: str):
         logger.info("Attaching Playwright to local browser DevTools on port %s.", port)
-        # This only receives the traditional /json/version endpoint. Chrome's
-        # built-in M144+ approval socket is rejected during discovery above.
-        browser = w.playwright.chromium.connect_over_cdp(endpoint, timeout=20000)
+        # This receives either the traditional /json/version endpoint or the
+        # exact DevToolsActivePort websocket written by Chrome 144+. Chrome's
+        # chrome://inspect remote-debugging server holds the
+        # websocket handshake while its one-time "Allow remote debugging"
+        # consent sheet is visible.  Give the user enough time to approve it;
+        # the old 20-second timeout made a valid signed-in browser look dead.
+        browser = w.playwright.chromium.connect_over_cdp(endpoint, timeout=120000)
         if not browser.contexts:
             raise RuntimeError("DevTools connected but did not expose a browser context.")
         w.browser = browser
         w.browser_port = port
         return browser
 
-    def _existing_browser(self, w: PlaywrightWorker, port: Optional[int], errors: list):
+    def _existing_browser(self, w: PlaywrightWorker, port: Optional[int], errors: list,
+                          browser_preference: Optional[str] = None):
         if w.browser is not None:
             if w.browser.is_connected():
                 if port is None or port == w.browser_port:
@@ -574,12 +593,19 @@ foreach ($root in $roots) {
 
         candidates = []
         if port is None:
-            # First check the normal profile if it uses the legacy CDP endpoint,
-            # then reconnect to the runner's durable profile. Chrome 144+'s
-            # built-in remote-debugging socket is intentionally skipped because
-            # it is not compatible with Playwright's CDP handshake.
-            for profile_dir in (self._chrome_user_data_dir(), self._managed_chrome_profile()):
-                if profile_dir == self._managed_chrome_profile():
+            # First check the normal profile (including Chrome 144+'s
+            # DevToolsActivePort file), then reconnect to the runner's durable
+            # profile.  The file-based endpoint is needed because the newer
+            # chrome://inspect server intentionally returns 404 for /json/version.
+            if browser_preference == "Edge":
+                profile_dirs = (self._edge_user_data_dir(),)
+            elif browser_preference == "Chrome":
+                profile_dirs = (self._chrome_user_data_dir(), self._managed_chrome_profile())
+            else:
+                profile_dirs = (self._chrome_user_data_dir(), self._edge_user_data_dir(), self._managed_chrome_profile())
+            managed_profile = self._managed_chrome_profile()
+            for profile_dir in profile_dirs:
+                if profile_dir == managed_profile:
                     marked_port = self._runner_debug_port(profile_dir)
                     if marked_port:
                         candidate = (marked_port, "")
@@ -588,6 +614,11 @@ foreach ($root in $roots) {
                 managed = self._managed_debug_port(profile_dir)
                 if managed and managed not in candidates:
                     candidates.append(managed)
+            # Fall back to the conventional HTTP discovery port only when no
+            # profile marker was found.  Probing it first can trigger a second
+            # Chrome consent prompt on newer builds.
+            if self.cdp_port and not any(candidate_port == self.cdp_port for candidate_port, _ in candidates):
+                candidates.append((self.cdp_port, ""))
         else:
             # Keep explicit CDP port connections available for callers that
             # deliberately choose a specific browser endpoint.
@@ -602,6 +633,62 @@ foreach ($root in $roots) {
             except Exception as exc:
                 errors.append(f"Local DevTools on port {candidate_port}: {self._exception_detail(exc)}")
         return None
+
+    def connect_cdp_url(self, url: str, create_if_missing: bool = False,
+                        browser: Optional[str] = None) -> bool:
+        """Attach to an existing CDP browser and open a permitted web app URL.
+
+        Media workflows use this generic variant because YouTube Studio is not
+        an AI Studio route. It deliberately does not launch a managed profile.
+        The caller must provide a Gemini or YouTube Studio HTTPS URL.
+        """
+        candidate = (url or "").strip()
+        parsed = urlsplit(candidate)
+        allowed_hosts = {"gemini.google.com", "studio.youtube.com"}
+        if parsed.scheme != "https" or parsed.netloc.lower() not in allowed_hosts:
+            raise ValueError("The browser target must be a Gemini or YouTube Studio HTTPS URL.")
+        target = urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, parsed.fragment))
+
+        def _connect(w: PlaywrightWorker):
+            errors = []
+            attached_browser = self._existing_browser(w, None, errors, browser_preference=browser)
+            if attached_browser is None:
+                return False
+            session_id = self._session_id()
+            assigned = w.pages.get(session_id)
+            contexts = attached_browser.contexts
+            used_pages = list(w.pages.values())
+            available = [page for context in contexts for page in context.pages
+                         if page not in used_pages and not page.is_closed()]
+
+            def matches(page):
+                if page.is_closed():
+                    return False
+                current = urlsplit(page.url)
+                return (current.scheme, current.netloc.lower(), current.path, current.query) == (
+                    parsed.scheme, parsed.netloc.lower(), parsed.path or "/", parsed.query
+                )
+
+            page = assigned if assigned is not None and matches(assigned) else None
+            page = page or next((item for item in available if matches(item)), None)
+            if page is None:
+                if not create_if_missing:
+                    page = assigned if assigned is not None and not assigned.is_closed() else None
+                    if page is None:
+                        page = next((item for item in available if item.url == "about:blank"), None)
+                if page is None and create_if_missing:
+                    page = contexts[0].new_page()
+                if page is None:
+                    return False
+                page.goto(target, wait_until="domcontentloaded", timeout=30000)
+            w.active_page = page
+            w.pages[session_id] = page
+            w.context = page.context
+            w._connected = True
+            page.bring_to_front()
+            return True
+
+        return bool(self._execute(_connect, timeout=180.0))
 
     def _open_studio_page(
         self, w: PlaywrightWorker, browser, target_url: Optional[str], create: bool, use_blank: bool = False,

@@ -182,6 +182,26 @@ class EditorBridge:
             "thinking_keywords": ["thinking", "generating", "working"],
             "url": "https://aistudio.google.com/"
         },
+        "gemini": {
+            "display": "Gemini",
+            "process_names": [],
+            "task_dir": "",
+            "task_file": "",
+            "icon": "G",
+            "chat_hotkey": "",
+            "thinking_keywords": [],
+            "url": "https://gemini.google.com/app",
+        },
+        "youtube_studio": {
+            "display": "YouTube Studio",
+            "process_names": [],
+            "task_dir": "",
+            "task_file": "",
+            "icon": "▶",
+            "chat_hotkey": "",
+            "thinking_keywords": [],
+            "url": "https://studio.youtube.com/",
+        },
     }
 
     def __init__(self, project_path: str = None, editor: str = "antigravity", browser_session_id: str = None):
@@ -195,6 +215,7 @@ class EditorBridge:
         self.auto_rotate_model = True    # Auto-switch to another available model if quota is exceeded
         self.auto_republish_test = False  # Publishing is manual unless explicitly enabled in settings
         self.configured_browser_url = ""
+        self._media_workflow = None
         self.detected_browser_url = ""   # Stores last detected browser URL
         self.last_ai_studio_error = None # Stores last detected Google AI Studio error
         self._model_rotation_count = 0
@@ -235,6 +256,11 @@ class EditorBridge:
 
     def begin_workflow(self, *, resume: bool = False) -> None:
         """Reset the Antigravity chat target for a new run, preserving it on resume."""
+        if self._editor in ("gemini", "youtube_studio"):
+            if self._media_workflow is None:
+                raise RuntimeError("Configure the media workflow before starting.")
+            self._media_workflow.begin(resume=resume)
+            return
         if self._editor != "antigravity":
             return
         with self._antigravity_target_lock:
@@ -247,6 +273,21 @@ class EditorBridge:
                 self._antigravity_expected_user_message_count = None
                 self._antigravity_wait_baseline = None
                 self._antigravity_last_submitted_prompt = None
+
+    def configure_media(self, *, gemini, youtube, output, model, audience, browser="Chrome"):
+        from media_workflow import MediaWorkflow
+        self._media_workflow = MediaWorkflow(
+            self.browser_session_id, gemini=gemini, youtube=youtube, output=output,
+            model=model, audience=audience, browser=browser, status=self._emit_status, cancel=self._cancel_wait,
+        )
+        return self._media_workflow
+
+    def execute_media_step(self, step, prompt, *, final=False):
+        if self._media_workflow is None:
+            raise RuntimeError("Configure the media workflow before starting.")
+        return self._media_workflow.execute_auto(
+            prompt, final=final, service="youtube" if self._editor == "youtube_studio" else "gemini"
+        )
 
     @property
     def visual_detector(self):
