@@ -571,12 +571,18 @@ class AutoPromptGUI:
         self._media_frame = tk.Frame(config_bar, bg=COLORS["bg_card"])
         self._media_youtube_var = tk.StringVar(value=YOUTUBE_HOME)
         self._media_output_var = tk.StringVar()
-        self._media_model_var = tk.StringVar(value="Current")
+        # "Auto-detect" follows the model already selected in Gemini.  The
+        # explicit Neon/Helium choices are only applied when the user asks for
+        # one; there is no hidden fallback to a different model.
+        self._media_model_var = tk.StringVar(value="Auto-detect")
         # Chrome's signed-in profile is the supported media session.  It is
         # attached through chrome://inspect rather than a disposable runner
         # profile so Gemini and YouTube keep the user's existing accounts.
         self._media_browser_var = tk.StringVar(value="Chrome")
-        self._media_audience_var = tk.StringVar(value="Select")
+        # Media uploads are always private and not made for kids.  Keep this as
+        # an internal value for the upload bridge, but do not expose a selector
+        # that can accidentally produce an invalid upload configuration.
+        self._media_audience_var = tk.StringVar(value="not made for kids")
         media_row = tk.Frame(self._media_frame, bg=COLORS["bg_card"])
         self._media_youtube_row = media_row
         media_row.pack(fill=tk.X)
@@ -595,6 +601,8 @@ class AutoPromptGUI:
         tk.Entry(media_options, textvariable=self._media_output_var, bg=COLORS["bg_input"],
                  fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat").pack(
                      side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
+        tk.Button(media_options, text="Browse…", command=self._browse_media_output,
+                  bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat").pack(side=tk.LEFT, padx=4)
         tk.Label(media_options, text="Browser", bg=COLORS["bg_card"],
                  fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
         ttk.Combobox(media_options, textvariable=self._media_browser_var,
@@ -604,12 +612,10 @@ class AutoPromptGUI:
         tk.Label(self._media_model_frame, text="Model", bg=COLORS["bg_card"],
                  fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
         ttk.Combobox(self._media_model_frame, textvariable=self._media_model_var,
-                     values=("Current", "Neon", "Helium"), width=9).pack(side=tk.LEFT)
-        tk.Label(media_options, text="Audience", bg=COLORS["bg_card"],
+                     values=("Auto-detect", "Neon", "Helium"),
+                     state="readonly", width=11).pack(side=tk.LEFT)
+        tk.Label(media_options, text="Audience: not made for kids", bg=COLORS["bg_card"],
                  fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
-        ttk.Combobox(media_options, textvariable=self._media_audience_var,
-                     values=("Select", "made for kids", "not made for kids"),
-                     state="readonly", width=17).pack(side=tk.LEFT)
         tk.Button(media_options, text="Save settings", command=self._save_media_settings,
                   bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat").pack(side=tk.LEFT, padx=4)
 
@@ -1282,9 +1288,11 @@ class AutoPromptGUI:
             self._studio_url_var.set(studio_url)
             self._media_youtube_var.set(target.get("youtube_url", YOUTUBE_HOME))
             self._media_output_var.set(target.get("media_output", ""))
-            self._media_model_var.set(target.get("media_model", "Current"))
+            saved_model = target.get("media_model", "Auto-detect")
+            # Migrate the old label without changing the selected workflow.
+            self._media_model_var.set("Auto-detect" if saved_model == "Current" else saved_model)
             self._media_browser_var.set(target.get("media_browser", "Chrome"))
-            self._media_audience_var.set(target.get("media_audience", "Select"))
+            self._media_audience_var.set("not made for kids")
             self._on_editor_change()
             self.bridge.mode = self._mode_var.get()
             existing_engine = self.engines.get(name)
@@ -1317,7 +1325,7 @@ class AutoPromptGUI:
                 media_output=self._media_output_var.get().strip(),
                 media_model=self._media_model_var.get().strip(),
                 media_browser=self._media_browser_var.get(),
-                media_audience=self._media_audience_var.get(),
+                media_audience="not made for kids",
             )
         self._workflow_target_settings[wf_name] = entry
 
@@ -1371,6 +1379,22 @@ class AutoPromptGUI:
             self._start_connection_monitor()
         return url
 
+    def _browse_media_output(self):
+        """Choose the local folder where Gemini artifacts are collected."""
+        if not self._active_workflow:
+            return
+        current = self._media_output_var.get().strip()
+        initial = current if current and os.path.isdir(current) else str(default_output(self._active_workflow.name))
+        selected = filedialog.askdirectory(
+            parent=self.root,
+            title="Choose Gemini output folder",
+            initialdir=initial if os.path.isdir(initial) else str(Path.home() / "Downloads"),
+            mustexist=False,
+        )
+        if selected:
+            self._media_output_var.set(selected)
+            self._save_media_settings()
+
     def _save_media_settings(self):
         if not self._active_workflow:
             return None
@@ -1385,6 +1409,9 @@ class AutoPromptGUI:
         if editor == "youtube_studio":
             self._media_youtube_var.set(primary)
         self._media_youtube_var.set(youtube)
+        # The upload policy is deliberately fixed for this workflow.  This
+        # keeps the UI and the YouTube upload bridge in agreement.
+        self._media_audience_var.set("not made for kids")
         wf_name = self._active_workflow.name
         self._capture_workflow_target(wf_name)
         if not self._save_settings():
@@ -1400,9 +1427,9 @@ class AutoPromptGUI:
             gemini=primary if editor == "gemini" else GEMINI_HOME,
             youtube=youtube,
             output=self._media_output_var.get().strip() or str(default_output(wf_name)),
-            model="" if self._media_model_var.get() == "Current" else self._media_model_var.get(),
+            model="" if self._media_model_var.get() in ("Current", "Auto-detect") else self._media_model_var.get(),
             browser=self._media_browser_var.get(),
-            audience=self._media_audience_var.get(),
+            audience="not made for kids",
         )
 
     def _open_media(self, service):
