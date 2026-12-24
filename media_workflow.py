@@ -232,10 +232,16 @@ def extract_video_thumbnail(video, destination):
             raise RuntimeError("Could not open the downloaded video for thumbnail extraction.")
         fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        # Skip the first second when possible so a fade-in/black intro is not
-        # selected as the YouTube poster frame.
+        # Skip the branded/fade-in intro. A frame at one second was often just
+        # the generic gold swirl intro, which made every upload look identical.
+        # Pick a representative frame from the first fifth of the finished
+        # video while keeping one second at the end as a safety margin.
+        duration = (frame_count / fps) if fps > 0 and frame_count > 0 else 0.0
+        target_seconds = max(15.0, duration * 0.20)
+        if duration > 0:
+            target_seconds = min(target_seconds, max(1.0, duration - 1.0))
         if fps > 0 and frame_count > 0:
-            capture.set(cv2.CAP_PROP_POS_FRAMES, min(frame_count - 1, max(0, int(fps))))
+            capture.set(cv2.CAP_PROP_POS_MSEC, target_seconds * 1000.0)
         ok, frame = capture.read()
         if not ok or frame is None:
             raise RuntimeError("The downloaded video did not expose a readable frame.")
@@ -286,13 +292,17 @@ class MediaWorkflow:
     """Owns one workflow's browser tabs and its persistent media manifest."""
 
     def __init__(self, session_id, gemini=GEMINI_HOME, youtube=YOUTUBE_HOME,
-                 output=None, model="", audience="", status=None, cancel=None, browser="Chrome"):
+                 output=None, model="", audience="", status=None, cancel=None,
+                 browser="Chrome", visibility="public"):
         self.session_id = session_id
         self.gemini = media_url(gemini, "gemini")
         self.youtube = media_url(youtube, "youtube")
         self.output = Path(output or default_output(session_id)).expanduser().resolve()
         self.model = (model or "").strip()
         self.audience = audience
+        self.visibility = str(visibility or "public").strip().casefold()
+        if self.visibility not in ("public", "private", "unlisted"):
+            raise ValueError("Choose public, private, or unlisted video visibility.")
         if browser not in MEDIA_BROWSERS:
             raise ValueError("Select Edge or Chrome for the media browser.")
         self.browser = browser
@@ -1535,7 +1545,7 @@ class MediaWorkflow:
     def _upload(self):
         if self.manifest.get("upload_saved"):
             # Resuming after a crash can reach Step 26 even though Studio had
-            # already saved the private video. Treat that confirmed result as
+            # already saved the video. Treat that confirmed result as
             # success and keep the retry idempotent; never start a second
             # upload for an artifact whose save was recorded.
             if not self.manifest.get("local_cleanup"):
@@ -1545,6 +1555,7 @@ class MediaWorkflow:
         expected = channel_id(self.youtube)
         if self.audience not in ("made for kids", "not made for kids"):
             raise ValueError("Choose the video's audience before uploading.")
+        self.manifest["upload_visibility"] = self.visibility
         video = Path(self.manifest.get("video", ""))
         thumbnail = Path(self.manifest.get("thumbnail", ""))
         if not video.is_file() or not thumbnail.is_file():
@@ -1777,9 +1788,19 @@ class MediaWorkflow:
             title.wait_for(state="visible", timeout=600000)
             title.fill(metadata["title"])
             page.locator("#description-textarea #textbox").first.fill(metadata["description"])
-            thumb = page.locator('input[type="file"][accept*="image"]').first
+            thumb = page.locator(
+                'input[type="file"][accept*="image" i], input#file-loader'
+            ).first
             thumb.wait_for(state="attached", timeout=15000)
             self._set_file_input(page, thumb, thumbnail)
+            try:
+                accepted_thumbnail = int(thumb.evaluate(
+                    "el => el.files ? el.files.length : 0"
+                ))
+            except Exception:
+                accepted_thumbnail = 0
+            if accepted_thumbnail < 1:
+                raise RuntimeError("YouTube Studio did not accept the thumbnail file.")
             audience_text = "Yes, it's made for kids" if self.audience == "made for kids" else "No, it's not made for kids"
             radio = self._visible(page.get_by_text(audience_text, exact=False))
             if radio is None:
@@ -1796,13 +1817,33 @@ class MediaWorkflow:
                     raise RuntimeError("Could not find the YouTube tags field.")
                 tags.fill(", ".join(metadata["tags"]))
                 tags.press("Enter")
+            desired_visibility = self.visibility.upper()
+            visibility_label = desired_visibility.capitalize()
+
+            def find_visibility_choice():
+                choice = self._visible(page.locator(
+                    f'#{self.visibility}-radio-button, '
+                    f'[role="radio"][name="{desired_visibility}"], '
+                    f'tp-yt-paper-radio-button[name="{desired_visibility}"], '
+                    f'[data-value="{desired_visibility}"], '
+                    f'[aria-label*="{visibility_label}" i]'
+                ))
+                if choice is not None:
+                    return choice
+                choice = self._visible(page.get_by_text(
+                    re.compile(rf"^{re.escape(visibility_label)}$", re.I)
+                ))
+                if choice is not None:
+                    return choice
+                return self._visible_text(page.get_by_text(
+                    re.compile(rf"^{re.escape(visibility_label)}$", re.I)
+                ))
+
+            visibility_choice = None
             for _ in range(3):
                 self._ensure_active()
-                private = self._visible(page.locator(
-                    '#private-radio-button, [role="radio"][name="PRIVATE"], '
-                    'tp-yt-paper-radio-button[name="PRIVATE"]'
-                ))
-                if private is not None:
+                visibility_choice = find_visibility_choice()
+                if visibility_choice is not None:
                     break
                 force_next = False
                 nxt = self._visible(page.get_by_role("button", name=re.compile(r"^Next$", re.I)))
@@ -1824,50 +1865,36 @@ class MediaWorkflow:
             # Studio paints the visibility screen asynchronously after the
             # third Next click.  Querying only once here races that repaint
             # and used to report a valid draft as "Private not found".
-            private = None
-            private_deadline = time.monotonic() + 60
-            while private is None and time.monotonic() < private_deadline:
-                private = self._visible(page.locator(
-                    '#private-radio-button, [role="radio"][name="PRIVATE"], '
-                    'tp-yt-paper-radio-button[name="PRIVATE"], '
-                    '[data-value="PRIVATE"], [aria-label*="private" i]'
-                ))
-                if private is None:
-                    private = self._visible(page.get_by_text(re.compile(r"^Private$", re.I)))
-                if private is None:
-                    private = self._visible_text(page.get_by_text(re.compile(r"^Private$", re.I)))
-                if private is None:
-                    candidate = page.get_by_text(re.compile(r"^Private$", re.I))
-                    if candidate.count():
-                        try:
-                            if candidate.first.is_visible(timeout=500):
-                                private = candidate.first
-                        except Exception:
-                            pass
-                if private is None:
+            visibility_deadline = time.monotonic() + 60
+            while visibility_choice is None and time.monotonic() < visibility_deadline:
+                visibility_choice = find_visibility_choice()
+                if visibility_choice is None:
                     time.sleep(0.5)
-            if private is None:
-                raise RuntimeError("Could not verify private visibility.")
+            if visibility_choice is None:
+                raise RuntimeError(f"Could not verify {self.visibility} visibility.")
             try:
-                private.click(force=True, timeout=10000)
+                visibility_choice.click(force=True, timeout=10000)
             except Exception:
-                private.evaluate("el => el.click()")
-            if not self._selected(private):
+                visibility_choice.evaluate("el => el.click()")
+            if not self._selected(visibility_choice):
                 # Studio's radio component updates aria-checked asynchronously;
                 # re-query the live component once before failing the upload.
                 confirmed = self._visible(page.locator(
-                    '#private-radio-button[aria-checked="true"], '
-                    '[role="radio"][name="PRIVATE"][aria-checked="true"], '
-                    'tp-yt-paper-radio-button[name="PRIVATE"][aria-checked="true"]'
+                    f'#{self.visibility}-radio-button[aria-checked="true"], '
+                    f'[role="radio"][name="{desired_visibility}"][aria-checked="true"], '
+                    f'tp-yt-paper-radio-button[name="{desired_visibility}"][aria-checked="true"]'
                 ))
                 # Some Studio builds render the selected choice as a text
                 # label with no radio semantics.  We have already clicked the
                 # exact Private label above; accept that build's state rather
                 # than treating a missing aria attribute as a public upload.
                 if confirmed is None and not (
-                    private is not None and (private.inner_text() or "").strip().casefold() == "private"
+                    visibility_choice is not None
+                    and (visibility_choice.inner_text() or "").strip().casefold() == self.visibility
                 ):
-                    raise RuntimeError("YouTube Studio did not confirm private visibility.")
+                    raise RuntimeError(
+                        f"YouTube Studio did not confirm {self.visibility} visibility."
+                    )
             save = self._visible(page.get_by_role("button", name=re.compile(r"^(Save|Done)$", re.I)))
             if save is None:
                 save = self._visible_text(page.get_by_text(re.compile(r"^(Save|Done)$", re.I), exact=True))
@@ -1897,9 +1924,13 @@ class MediaWorkflow:
         url = self._call(upload, timeout=600, service="youtube")
         self.manifest["upload_saved"] = True
         self.manifest["studio_page"] = url
+        self.manifest["upload_visibility"] = self.visibility
         self._save()
         self._cleanup_uploaded_media()
-        return "YouTube Studio private save submitted. Check Studio for processing status."
+        return (
+            f"YouTube Studio {self.visibility} save submitted. "
+            "Check Studio for processing status."
+        )
 
     def _cleanup_uploaded_media(self):
         """Remove generated media only after Studio confirms the upload.
@@ -2027,7 +2058,7 @@ class MediaWorkflow:
             # Step 26 is routed through the Studio service, but it still owns
             # the remaining media lifecycle: metadata extraction, poster
             # thumbnail creation, Full-HD validation, and the idempotent
-            # private save.  Calling _upload() directly here used to skip
+            # public save. Calling _upload() directly here used to skip
             # metadata/thumbnail preparation when Step 25 and Step 26 were
             # separate enabled steps, so the run stopped before uploading.
             if self.manifest.get("upload_saved"):
@@ -2056,7 +2087,7 @@ class MediaWorkflow:
             self._finish_video(state)
             self.manifest.pop("auto_step", None)
             self._save()
-            return "Video uploaded privately."
+            return f"Video uploaded {self.visibility}."
 
         kind = infer_media_step(prompt)
         adopted_upload_package = False
@@ -2133,7 +2164,7 @@ class MediaWorkflow:
             self._finish_video(state)
         self.manifest.pop("auto_step", None)
         self._save()
-        return f"Gemini {kind} step completed." if kind != "upload" else "Video uploaded privately."
+        return f"Gemini {kind} step completed." if kind != "upload" else f"Video uploaded {self.visibility}."
 
     def execute(self, action, prompt):
         if self.run_dir is None:

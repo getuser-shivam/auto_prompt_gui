@@ -188,7 +188,7 @@ class WorkflowResumeTests(unittest.TestCase):
             # the upload: disable the repeat before WorkflowEngine reaches its
             # loop transition.
             engine.loop_mode = False
-            return "Video uploaded privately."
+            return "Video uploaded public."
 
         engine.send_and_wait_fn = upload
         engine.on_loop_wait = lambda *_args: loop_wait_seen.set()

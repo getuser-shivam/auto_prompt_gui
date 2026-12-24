@@ -113,8 +113,12 @@ class MediaTests(unittest.TestCase):
         chrome = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Chrome")
         self.assertEqual(edge.browser, "Edge")
         self.assertEqual(chrome.browser, "Chrome")
+        self.assertEqual(chrome.visibility, "public")
+        self.assertEqual(MediaWorkflow("test", visibility="unlisted").visibility, "unlisted")
         with self.assertRaises(ValueError):
             MediaWorkflow("test", browser="Unknown")
+        with self.assertRaises(ValueError):
+            MediaWorkflow("test", visibility="invalid")
 
     def test_quota_banner_is_not_treated_as_an_active_generation(self):
         class Notice:
@@ -244,7 +248,7 @@ class MediaTests(unittest.TestCase):
             workflow.manifest = {
                 "upload_saved": True,
                 "studio_page": "https://studio.youtube.com/video/test-id/edit",
-                "auto_step": {"kind": "upload", "prompt": "upload privately"},
+                "auto_step": {"kind": "upload", "prompt": "upload publicly"},
                 "local_cleanup": {"removed": ["video.mp4", "thumbnail.jpg"]},
             }
             result = workflow.execute("upload", "")
@@ -272,7 +276,7 @@ class MediaTests(unittest.TestCase):
                     final=True,
                     service="youtube",
                 )
-            self.assertEqual(result, "Video uploaded privately.")
+            self.assertEqual(result, "Video uploaded public.")
             finish_mock.assert_called_once()
             upload_mock.assert_not_called()
             self.assertNotIn("auto_step", workflow.manifest)
@@ -375,8 +379,8 @@ class MediaTests(unittest.TestCase):
           <button role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">No, it's not made for kids</button>
           <button onclick="document.querySelector('#tags').hidden=false">Show more</button>
           <div id="tags" hidden><input aria-label="Tags"></div>
-          <button onclick="document.querySelector('#private').hidden=false">Next</button>
-          <button id="private" hidden role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Private</button>
+          <button onclick="document.querySelector('#public').hidden=false">Next</button>
+          <button id="public" hidden role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Public</button>
           <button onclick="document.querySelector('#saved').hidden=false">Save</button>
           <p id="saved" hidden>Video saved</p>
         </section>
@@ -412,7 +416,7 @@ class MediaTests(unittest.TestCase):
             self.assertIn("thumbnail.jpg", workflow.manifest["local_cleanup"]["removed"])
             self.assertIn("video.mp4", workflow.manifest["local_cleanup"]["removed"])
             self.assertEqual(pages["youtube"].locator("#title-textarea #textbox").inner_text(), "Test title")
-            # Replaying Step 26 after Studio already saved the private video
+            # Replaying Step 26 after Studio already saved the public video
             # is a no-op success, never a duplicate upload or a retry loop.
             self.assertEqual(
                 workflow.execute("upload", ""),

@@ -578,7 +578,7 @@ class AutoPromptGUI:
         # Media uses the same persistent managed Playwright profile as Google
         # AI Studio; it never depends on chrome://inspect consent dialogs.
         self._media_browser_var = tk.StringVar(value="Chrome")
-        # Media uploads are always private and not made for kids.  Keep this as
+        # Media uploads are public by default and not made for kids. Keep this as
         # an internal value for the upload bridge, but do not expose a selector
         # that can accidentally produce an invalid upload configuration.
         self._media_audience_var = tk.StringVar(value="not made for kids")
@@ -1327,6 +1327,7 @@ class AutoPromptGUI:
                 media_model="Automatic (Neon → Helium)",
                 media_browser=self._media_browser_var.get(),
                 media_audience="not made for kids",
+                media_visibility="public",
             )
         self._workflow_target_settings[wf_name] = entry
 
@@ -1410,7 +1411,7 @@ class AutoPromptGUI:
         if editor == "youtube_studio":
             self._media_youtube_var.set(primary)
         self._media_youtube_var.set(youtube)
-        # The upload policy is deliberately fixed for this workflow.  This
+        # The upload policy is deliberately fixed for this workflow. This
         # keeps the UI and the YouTube upload bridge in agreement.
         self._media_audience_var.set("not made for kids")
         wf_name = self._active_workflow.name
@@ -1433,6 +1434,7 @@ class AutoPromptGUI:
             model="",
             browser=self._media_browser_var.get(),
             audience="not made for kids",
+            visibility="public",
         )
         return media
 
@@ -2197,7 +2199,7 @@ class AutoPromptGUI:
             prompt = str(state.get("prompt") or "").strip()
             step_prompt = workflow.steps[step_index].prompt.strip()
             if manifest.get("upload_saved"):
-                # A crash can occur after Studio has saved the private video
+                # A crash can occur after Studio has saved the public video
                 # but before the workflow engine records Step 26 complete.
                 # Resume that upload step as an idempotent confirmation; do
                 # not discard the checkpoint and adopt a different package.
@@ -2506,7 +2508,7 @@ class AutoPromptGUI:
         if editor_key in MEDIA_EDITORS:
             engine.send_and_wait_fn = None
             engine.send_prompt_fn = None
-            self._log("Media workflow waits for each action. Uploads are saved privately.", "info")
+            self._log("Media workflow waits for each action. Uploads are saved publicly.", "info")
         elif bridge.mode == "auto_interact":
             if bridge.editor == "clipboard":
                 # Special Case: Clipboard target + Auto-Interaction = Internal AI
