@@ -554,6 +554,42 @@ class MediaWorkflow:
         return None
 
     @staticmethod
+    def _artifact_response(page, kind):
+        """Return the newest Gemini response that actually owns an artifact.
+
+        A long export can finish in a response node older than the last text
+        node Gemini paints.  Looking only at ``_response(page)`` then reports
+        "no response" even though the finished MP4 and its Download control
+        are still present in the conversation.  Search newest-to-oldest and
+        use the page as a final fallback for DOM variants without the
+        ``model-response`` wrapper.
+        """
+        selectors = ("model-response", ".model-response-text", ".response-container")
+        for selector in selectors:
+            try:
+                matches = page.locator(selector).all()
+            except Exception:
+                matches = []
+            for candidate in reversed(matches):
+                try:
+                    if kind == "video":
+                        if any(MediaWorkflow._usable_video(item)
+                               for item in candidate.locator("video").all()):
+                            return candidate
+                        if MediaWorkflow._visible(candidate.locator(
+                            'button[aria-label*="download video" i], '
+                            'a[download][href*=".mp4" i]'
+                        )) is not None:
+                            return candidate
+                    else:
+                        if any(MediaWorkflow._usable_image(item)
+                               for item in candidate.locator("img").all()):
+                            return candidate
+                except Exception:
+                    continue
+        return MediaWorkflow._response(page)
+
+    @staticmethod
     def _same_gemini_chat(pending_url: str, current_url: str) -> bool:
         """Match the configured Gemini chat while tolerating harmless URL churn.
 
@@ -987,7 +1023,7 @@ class MediaWorkflow:
         }
 
     def _artifact_count(self, page, kind):
-        response = self._response(page)
+        response = self._artifact_response(page, kind)
         if response is None:
             return 0
         if kind == "video":
@@ -998,6 +1034,89 @@ class MediaWorkflow:
                 'button[aria-label*="download video" i], a[download][href*=".mp4" i]'
             ).all())
         return sum(self._usable_image(item) for item in response.locator("img").all())
+
+    @staticmethod
+    def _stream_video_source(page, source, destination):
+        """Stream a Gemini MP4 with HTTP ranges instead of buffering it.
+
+        Playwright's ``APIResponse.body()`` and some browser download paths
+        materialize the entire response in memory.  Native 1080p exports can
+        exceed 512 MB, so Chromium rejects that operation before the file can
+        be saved.  The contribution URL supports byte ranges; fetch bounded
+        chunks with the authenticated browser cookies and write them directly
+        to disk.
+        """
+        cookies = page.context.cookies(source)
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": page.url,
+            "Cookie": "; ".join(
+                f"{item['name']}={item['value']}" for item in cookies
+            ),
+        }
+        chunk_size = 8 * 1024 * 1024
+        start = 0
+        total = None
+        destination = Path(destination)
+        temp_path = destination.with_suffix(destination.suffix + ".part")
+        try:
+            with temp_path.open("wb") as output:
+                while total is None or start < total:
+                    end = start + chunk_size - 1
+                    request = urllib.request.Request(
+                        source,
+                        headers={**headers, "Range": f"bytes={start}-{end}"},
+                    )
+                    with urllib.request.urlopen(request, timeout=180) as response:
+                        status = int(getattr(response, "status", 200) or 200)
+                        content_type = (response.headers.get("Content-Type") or "").lower()
+                        if start == 0 and "text/html" in content_type:
+                            raise RuntimeError("Gemini returned an HTML page instead of the video artifact.")
+                        if status == 206:
+                            content_range = response.headers.get("Content-Range", "")
+                            match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range)
+                            if not match:
+                                raise RuntimeError("Gemini returned an invalid video range.")
+                            range_start, range_end, total_value = map(int, match.groups())
+                            if range_start != start:
+                                raise RuntimeError("Gemini returned a video range out of sequence.")
+                            total = total_value
+                            expected = range_end - range_start + 1
+                            data = bytearray()
+                            remaining = expected
+                            while remaining:
+                                piece = response.read(min(1024 * 1024, remaining))
+                                if not piece:
+                                    break
+                                data.extend(piece)
+                                remaining -= len(piece)
+                            data = bytes(data)
+                            if len(data) != expected:
+                                raise RuntimeError("Gemini ended a video range before its advertised boundary.")
+                        elif status == 200 and start == 0:
+                            data = response.read()
+                            total = len(data)
+                        else:
+                            raise RuntimeError(f"Gemini video download returned HTTP {status}.")
+                    if not data:
+                        raise RuntimeError("Gemini returned an empty video range.")
+                    output.write(data)
+                    output.flush()
+                    start += len(data)
+                    if total is not None and start > total:
+                        raise RuntimeError("Gemini returned more video data than advertised.")
+                    if total is not None and start < total and len(data) < 1:
+                        raise RuntimeError("Gemini video stream ended before completion.")
+            if total is not None and start != total:
+                raise RuntimeError(f"Gemini video stream ended at {start} of {total} bytes.")
+            temp_path.replace(destination)
+        except Exception:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+            raise
+        return destination
 
     @staticmethod
     def _usable_image(item):
@@ -1344,10 +1463,24 @@ class MediaWorkflow:
     def _download(self, kind, index=-1):
         def save(w):
             page = self._page(w, "gemini")
-            response = self._response(page)
+            # Gemini can paint the final text before attaching the MP4 node.
+            # Give the already-completed turn a bounded settling window
+            # instead of failing Step 25 and needlessly retrying the prompt.
+            response = None
+            artifact_deadline = time.monotonic() + 45
+            while response is None and time.monotonic() < artifact_deadline:
+                candidate = self._artifact_response(page, kind)
+                if candidate is not None and self._artifact_count(page, kind):
+                    response = candidate
+                    break
+                time.sleep(0.5)
             if response is None:
-                raise RuntimeError("No Gemini response is available to download.")
+                raise RuntimeError(f"No completed Gemini {kind} artifact is available to download.")
             is_image_kind = kind in ("image", "thumbnail")
+            # Some Gemini revisions omit the response wrapper around a
+            # finished export.  The artifact search can return the page itself
+            # in that case, and all following locators intentionally work on
+            # either scope.
             media = response.locator("video" if kind == "video" else "img")
             candidates = [item for item in media.all() if item.is_visible()]
             if kind == "video":
@@ -1410,6 +1543,21 @@ class MediaWorkflow:
                             return path
                     except Exception:
                         pass
+                # For a finished native video, stream the signed source
+                # directly. Waiting for Playwright's browser Download object
+                # can hang on very large exports, and its in-memory fallback
+                # is capped at roughly 512 MB.
+                if kind == "video":
+                    source = selected.evaluate("el => el.currentSrc || el.src || ''")
+                    if source and re.search(r"(?:\.mp4|/download(?:\?|$))", source, re.I):
+                        path = self.run_dir / "video.mp4"
+                        if path.exists():
+                            path = self.run_dir / ("video-" + uuid.uuid4().hex[:6] + ".mp4")
+                        try:
+                            self.status("download", "Streaming the finished Gemini MP4 in authenticated ranges.")
+                            return self._stream_video_source(page, source, path)
+                        except Exception as exc:
+                            self.status("download", f"Direct video streaming failed; trying Studio download: {exc}")
                 selected.scroll_into_view_if_needed(timeout=5000)
                 try:
                     selected.hover(force=True, timeout=5000)
@@ -1496,10 +1644,28 @@ class MediaWorkflow:
                     # runner process has no direct DNS route).  The response
                     # is kept in memory only for this one bounded artifact;
                     # the 2 GB free-space guard lives outside this function.
-                    response = page.context.request.get(source, timeout=900000)
-                    if not response.ok:
-                        raise RuntimeError(f"Gemini video download returned HTTP {response.status}.")
-                    temp_path.write_bytes(response.body())
+                    # APIResponse.body() materializes the entire export and
+                    # Chromium rejects native Full-HD renders above its
+                    # ~512-MB string limit. Stream the signed URL in chunks
+                    # instead; this preserves the native 1920x1080 artifact.
+                    request = urllib.request.Request(
+                        source,
+                        headers={
+                            "User-Agent": "Mozilla/5.0",
+                            "Referer": page.url,
+                            "Cookie": "; ".join(
+                                f"{item['name']}={item['value']}"
+                                for item in cookies
+                            ),
+                        },
+                    )
+                    with urllib.request.urlopen(request, timeout=900) as response:
+                        with temp_path.open("wb") as output:
+                            while True:
+                                chunk = response.read(4 * 1024 * 1024)
+                                if not chunk:
+                                    break
+                                output.write(chunk)
                     temp_path.replace(path)
                 except Exception as browser_download_error:
                     try:
@@ -1517,7 +1683,7 @@ class MediaWorkflow:
                         },
                     )
                     try:
-                        with urllib.request.urlopen(request, timeout=120) as response, temp_path.open("wb") as output:
+                        with urllib.request.urlopen(request, timeout=900) as response, temp_path.open("wb") as output:
                             while True:
                                 chunk = response.read(1024 * 1024)
                                 if not chunk:
