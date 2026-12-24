@@ -1723,6 +1723,11 @@ class MediaWorkflow:
             # upload for an artifact whose save was recorded.
             if not self.manifest.get("local_cleanup"):
                 self._cleanup_uploaded_media()
+            # A prior interrupted attempt may have left an error string in the
+            # manifest.  A confirmed save is authoritative; do not surface a
+            # stale failure after the upload has already published.
+            if self.manifest.pop("upload_error", None) is not None:
+                self._save()
             return self.manifest.get("studio_page") or self.manifest.get("youtube_video_url") or "saved"
         resuming_upload = bool(self.manifest.get("upload_started") and not self.manifest.get("upload_saved"))
         expected = channel_id(self.youtube)
@@ -1786,6 +1791,47 @@ class MediaWorkflow:
                 page.bring_to_front()
             except Exception:
                 pass
+            def adopt_published_confirmation():
+                """Adopt a publish that completed before the transport saw its toast."""
+                try:
+                    body = page.locator("body").inner_text(timeout=3000) or ""
+                except Exception:
+                    body = ""
+                if not re.search(r"^Video published$", body, re.I | re.M):
+                    return None
+                for link in page.locator('a[href*="youtu.be/"]').all():
+                    try:
+                        href = link.get_attribute("href") or ""
+                    except Exception:
+                        href = ""
+                    match = re.search(r"youtu\.be/([\w-]+)", href)
+                    if match:
+                        video_id = match.group(1)
+                        self.manifest["youtube_video_id"] = video_id
+                        self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                        upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
+                        return f"https://studio.youtube.com/video/{video_id}/edit"
+                return None
+            # A publish can succeed while the automation transport is waiting
+            # for Studio's short toast.  On the next retry, adopt that visible
+            # confirmation instead of reopening the details form or starting a
+            # second upload.
+            published_marker = self._visible_text(page.get_by_text(
+                re.compile(r"^Video published$", re.I), exact=True
+            ))
+            if published_marker is not None:
+                video_link = self._visible(page.locator('a[href*="youtu.be/"]'))
+                href = video_link.get_attribute("href") if video_link is not None else ""
+                match = re.search(r"youtu\.be/([\w-]+)", href or "")
+                if match:
+                    video_id = match.group(1)
+                    self.manifest["youtube_video_id"] = video_id
+                    self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                    upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
+                    return f"https://studio.youtube.com/video/{video_id}/edit"
+            adopted = adopt_published_confirmation()
+            if adopted:
+                return adopted
             if not channel_id(page.url):
                 page.wait_for_url(re.compile(r"https://studio\.youtube\.com/channel/UC[\w-]{22}"), timeout=30000)
             actual = channel_id(page.url)
@@ -1796,8 +1842,16 @@ class MediaWorkflow:
                 raise RuntimeError("The YouTube channel changed during this run.")
             self.manifest["channel_id"] = actual
 
-            def wait_for_upload_ready(upload_page, timeout=900):
+            def wait_for_upload_ready(upload_page, timeout=900, require_editor=False, allow_interrupted=False):
                 """Do not edit metadata or click Next while Studio is uploading."""
+                # The dashboard also contains an ``Upload interrupted`` row and
+                # a ``Resume upload`` button.  Never inspect that page as if it
+                # were the upload editor: stale dashboard text made the old
+                # retry path abort immediately after clicking Resume.
+                if require_editor and "/videos/upload" not in (upload_page.url or ""):
+                    raise RuntimeError(
+                        "YouTube Studio did not open the upload editor after resuming the interrupted draft."
+                    )
                 deadline = time.monotonic() + timeout
                 quiet = 0
                 last_report = 0.0
@@ -1808,6 +1862,26 @@ class MediaWorkflow:
                     except Exception:
                         body = ""
                     if re.search(r"upload interrupted|resume upload", body, re.I):
+                        # A real upload editor can briefly retain a stale
+                        # dashboard fragment while Polymer repaints.  Treat it
+                        # as an interrupted draft only when the editor itself
+                        # has no title field and no replacement file has been
+                        # selected.  After Resume upload, Studio keeps that
+                        # dashboard text while the native MP4 is being
+                        # re-ingested; the selected file is the authoritative
+                        # signal that the retry is active.
+                        editor_title = self._visible(upload_page.locator("#title-textarea #textbox"))
+                        selected_file = False
+                        try:
+                            selected_file = any(
+                                int(item.evaluate("el => el.files ? el.files.length : 0")) > 0
+                                for item in upload_page.locator('input[type="file"]').all()
+                            )
+                        except Exception:
+                            selected_file = False
+                        if editor_title is not None or (require_editor and (selected_file or allow_interrupted)):
+                            time.sleep(1)
+                            continue
                         self.manifest["upload_interrupted"] = True
                         raise RuntimeError(
                             "YouTube Studio reports an interrupted upload. "
@@ -1823,9 +1897,11 @@ class MediaWorkflow:
                         body,
                         re.I,
                     ))
+                    # Do not treat every element whose CSS class happens to
+                    # contain ``progress`` as an active transfer. Studio's
+                    # completed video player and timeline use that word too.
                     progress = self._visible(upload_page.locator(
-                        '[role="progressbar"], [aria-valuenow], '
-                        '[id*="progress" i], [class*="progress" i]'
+                        '[role="progressbar"], #upload-progress'
                     )) is not None
                     title_ready = self._visible(upload_page.locator("#title-textarea #textbox")) is not None
                     if title_ready and (complete or (not uploading and not progress)):
@@ -1850,12 +1926,29 @@ class MediaWorkflow:
 
             def find_saved_video():
                 """Return an already-saved Studio edit URL for this run."""
+                # Never navigate away from an active upload editor just to
+                # inspect the content list.  Studio uses ``d=ud`` for both an
+                # interrupted row and a live upload dialog; navigating the
+                # latter cancels the transfer we are trying to resume.
+                if "/videos/upload" in (page.url or "") and "d=ud" in (page.url or ""):
+                    return None
                 content_url = f"https://studio.youtube.com/channel/{actual}/videos"
                 try:
                     page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(5000)
-                except Exception:
-                    return None
+                except Exception as exc:
+                    # Studio may redirect /videos to its upload-list route
+                    # while the interrupted row is hydrating.  A concurrent
+                    # same-target navigation is harmless; wait for the route
+                    # already in progress instead of losing the resumable
+                    # draft.
+                    if "interrupted by another navigation" not in str(exc):
+                        return None
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        return None
                 links = page.locator('a[href*="/video/"][href$="/edit"]')
                 wanted = (metadata.get("title") or "").strip()
                 for candidate in links.all():
@@ -1910,21 +2003,89 @@ class MediaWorkflow:
             # file input mounted after the transfer has completed.  It is
             # still the live upload editor and should be reused directly.
             if "d=ud" in page.url:
-                upload_modal_open = True
+                # ``?d=ud`` is also used by Studio for the dashboard row that
+                # says "Upload interrupted".  Do not mistake that row for a
+                # live editor merely because it has a hidden .mp4 input.  A
+                # real resumed editor exposes the title field (or an active
+                # upload marker) before metadata can be entered.
+                upload_modal_open = (
+                    self._visible(page.locator("#title-textarea #textbox")) is not None
+                    or self._visible(page.locator(
+                        '[role="progressbar"], #upload-progress'
+                    )) is not None
+                    or (
+                        self._visible(page.get_by_text(re.compile(
+                            r"Upload complete|Processing will begin|Uploading",
+                            re.I,
+                        ))) is not None
+                        and self._visible(page.get_by_text(re.compile(
+                            r"Resume upload|Upload interrupted",
+                            re.I,
+                        ))) is None
+                    )
+                )
             if resuming_upload and not upload_modal_open:
                 # If the browser closed after the file transfer, Studio keeps
                 # the item as the newest private Draft.  Reopen that draft
                 # rather than uploading the same video a second time.
                 content_url = f"https://studio.youtube.com/channel/{actual}/videos"
-                page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
-                resume = self._visible(page.get_by_role(
-                    "button", name=re.compile(r"^resume upload$", re.I)
-                ))
-                if resume is None:
-                    resume = self._visible_text(page.get_by_text("Resume upload", exact=True))
+                try:
+                    page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
+                except Exception as exc:
+                    if "interrupted by another navigation" not in str(exc):
+                        raise
+                    page.wait_for_load_state("domcontentloaded", timeout=30000)
+                # Studio can paint the row several seconds after the route
+                # resolves, and its custom button briefly exists as a hidden
+                # duplicate.  Poll the exact visible control instead of
+                # immediately falling through to the unrelated Edit draft
+                # action.
+                resume = None
+                resume_deadline = time.monotonic() + 30
+                while time.monotonic() < resume_deadline and resume is None:
+                    for candidate in (
+                        self._visible(page.get_by_role(
+                            "button", name=re.compile(r"^resume upload$", re.I)
+                        )),
+                        self._visible(page.locator('button[aria-label="Resume upload"]')),
+                        self._visible_text(page.get_by_text("Resume upload", exact=True)),
+                    ):
+                        if candidate is not None:
+                            resume = candidate
+                            break
+                    if resume is None:
+                        page.wait_for_timeout(500)
                 if resume is not None:
                     upload_stage("resume_upload", "Found Studio's interrupted upload; reopening it and re-selecting the native MP4.")
-                    resume.click(force=True, timeout=30000)
+                    # Do not click the Resume button here.  Studio wires it to
+                    # a native Windows file picker; clicking it leaves that
+                    # modal open and DOM automation then talks to the stale
+                    # dashboard behind it.  The hidden .mp4 input is already
+                    # attached to the row, so setting it directly dispatches
+                    # the same change event without opening the OS picker.
+                    editor = None
+                    editor_deadline = time.monotonic() + 30
+                    while time.monotonic() < editor_deadline:
+                        candidates = [candidate for context in w.browser.contexts for candidate in context.pages
+                                      if not candidate.is_closed() and channel_id(candidate.url)
+                                      and "/videos/upload" in candidate.url]
+                        editor = next((candidate for candidate in candidates
+                                       if "udvid=" in candidate.url or "d=ud" in candidate.url), None)
+                        if editor is None and "/videos/upload" in page.url:
+                            editor = page
+                        if editor is not None:
+                            break
+                        time.sleep(0.25)
+                    if editor is None:
+                        raise RuntimeError(
+                            "Resume upload did not open a YouTube Studio upload editor tab."
+                        )
+                    page = editor
+                    w.pages[key] = page
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
                     page.wait_for_timeout(1500)
                     file_inputs = page.locator('input[type="file"]')
                     file_input = file_inputs.first
@@ -1932,9 +2093,10 @@ class MediaWorkflow:
                     self._set_file_input(page, file_input, video)
                     self.manifest["upload_started"] = True
                     self.manifest["upload_interrupted"] = False
+                    upload_stage("file_selected", "Studio accepted the native video file for the interrupted-upload retry; waiting for ingest.")
                     self._save()
                     upload_modal_open = True
-                    wait_for_upload_ready(page)
+                    wait_for_upload_ready(page, require_editor=True, allow_interrupted=True)
                 if upload_modal_open:
                     pass
                 else:
@@ -1970,7 +2132,7 @@ class MediaWorkflow:
             if resuming_upload:
                 # Re-check resumed editors too; they may expose the form while
                 # Studio is still transferring the replacement file.
-                wait_for_upload_ready(page)
+                wait_for_upload_ready(page, require_editor=True, allow_interrupted=True)
             if not upload_modal_open:
                 create = self._visible(page.get_by_role("button", name=re.compile(r"^create$", re.I)))
                 # Studio's current custom-element header exposes the visible
@@ -2050,7 +2212,18 @@ class MediaWorkflow:
                 upload_stage("file_selected", "Studio accepted the native video file; waiting for upload completion.")
                 self._save()
                 wait_for_upload_ready(page)
-            title = page.locator("#title-textarea #textbox").first
+            # The upload editor is rendered over the channel dashboard.  The
+            # dashboard can contain its own Public/Save/Next labels, so all
+            # metadata actions below must be scoped to Studio's upload dialog
+            # rather than queried from the whole page.
+            dialog = page.locator("ytcp-uploads-dialog").last
+            if dialog.count() == 0 or dialog.locator("#title-textarea #textbox").count() == 0:
+                dialog = page.locator('[role="dialog"]').last
+            if dialog.count() == 0 or dialog.locator("#title-textarea #textbox").count() == 0:
+                # Browser fixtures and older Studio builds render the upload
+                # form directly in the page without a dialog wrapper.
+                dialog = page
+            title = dialog.locator("#title-textarea #textbox").first
             # Large native Full HD uploads can remain on Studio's draft page
             # while the server finishes ingesting the file.  The title and
             # description editor is not mounted until that ingest completes;
@@ -2060,7 +2233,7 @@ class MediaWorkflow:
             title.wait_for(state="visible", timeout=60000)
             upload_stage("metadata", "Entering the title and full description after Studio confirmed the upload.")
             title.fill(metadata["title"])
-            description = page.locator("#description-textarea #textbox").first
+            description = dialog.locator("#description-textarea #textbox").first
             description.wait_for(state="visible", timeout=30000)
             description_text = metadata["description"]
             for attempt in range(3):
@@ -2077,28 +2250,77 @@ class MediaWorkflow:
                         "YouTube Studio did not retain the complete description before submission."
                     )
             upload_stage("metadata_verified", f"Verified title and description ({len(description_text)} characters).")
-            thumb = page.locator(
-                'input[type="file"][accept*="image" i], input#file-loader'
-            ).first
-            thumb.wait_for(state="attached", timeout=15000)
-            self._set_file_input(page, thumb, thumbnail)
-            thumbnail_deadline = time.monotonic() + 15
-            accepted_thumbnail = 0
-            while time.monotonic() < thumbnail_deadline:
-                try:
-                    accepted_thumbnail = int(thumb.evaluate(
-                        "el => el.files ? el.files.length : 0"
+            # Studio does not mount the thumbnail input until the Details tab
+            # has finished painting.  On a retry it may instead expose the
+            # already-uploaded thumbnail button and remove the input entirely.
+            # Never select the first file input blindly: that is frequently the
+            # native MP4 input and setting the JPG on it leaves Studio without a
+            # thumbnail while the automation continues to Save.
+            def thumbnail_preview_present():
+                for locator in (
+                    dialog.locator(
+                        'button[aria-label*="uploaded thumbnail" i], '
+                        'button[aria-label*="thumbnail preview" i], '
+                        '[id*="thumbnail" i] img[src^="blob:"]'
+                    ),
+                    dialog.get_by_text(re.compile(r"uploaded thumbnail|thumbnail uploaded", re.I)),
+                ):
+                    if self._visible(locator) is not None:
+                        return True
+                return False
+
+            thumb = None
+            thumbnail_deadline = time.monotonic() + 30
+            while time.monotonic() < thumbnail_deadline and thumb is None:
+                candidates = dialog.locator('input[type="file"]').all()
+                # Prefer an explicit image input.  Some Studio revisions use
+                # accept="image/*,video/*", so checking for image is more
+                # reliable than a hard-coded id.
+                for candidate in candidates:
+                    accept = (candidate.get_attribute("accept") or "").casefold()
+                    if "image" in accept:
+                        thumb = candidate
+                        break
+                if thumb is None:
+                    # If Studio has not mounted the input yet, expose it by
+                    # opening the thumbnail chooser.  This click is bounded
+                    # and only targets the upload dialog's thumbnail control.
+                    chooser = self._visible(dialog.get_by_text(
+                        re.compile(r"^(custom thumbnail|upload thumbnail)$", re.I),
+                        exact=False,
                     ))
-                except Exception:
-                    accepted_thumbnail = 0
-                if accepted_thumbnail >= 1:
-                    break
-                time.sleep(0.25)
-            if accepted_thumbnail < 1:
-                raise RuntimeError("YouTube Studio did not accept the thumbnail file.")
-            upload_stage("thumbnail_verified", "Studio accepted the 16:9 thumbnail file.")
+                    if chooser is not None:
+                        try:
+                            chooser.click(timeout=5000)
+                        except Exception:
+                            chooser.click(force=True)
+                    page.wait_for_timeout(500)
+                    continue
+            if thumb is None and thumbnail_preview_present():
+                upload_stage("thumbnail_verified", "Studio already has the thumbnail from an earlier upload attempt.")
+            else:
+                if thumb is None:
+                    raise RuntimeError("YouTube Studio did not expose the thumbnail file input.")
+                self._set_file_input(page, thumb, thumbnail)
+                thumbnail_deadline = time.monotonic() + 30
+                accepted_thumbnail = 0
+                while time.monotonic() < thumbnail_deadline:
+                    try:
+                        accepted_thumbnail = int(thumb.evaluate(
+                            "el => el.files ? el.files.length : 0"
+                        ))
+                    except Exception:
+                        accepted_thumbnail = 0
+                    if accepted_thumbnail >= 1 or thumbnail_preview_present():
+                        break
+                    time.sleep(0.25)
+                if accepted_thumbnail < 1 and not thumbnail_preview_present():
+                    raise RuntimeError(
+                        "YouTube Studio did not accept the thumbnail file; upload was not submitted."
+                    )
+                upload_stage("thumbnail_verified", "Studio accepted and displayed the 16:9 thumbnail file.")
             audience_text = "Yes, it's made for kids" if self.audience == "made for kids" else "No, it's not made for kids"
-            radio = self._visible(page.get_by_text(audience_text, exact=False))
+            radio = self._visible(dialog.get_by_text(audience_text, exact=False))
             if radio is None:
                 raise RuntimeError("Could not find the audience choice in YouTube Studio.")
             upload_stage("audience", "Selecting the audience setting.")
@@ -2106,10 +2328,10 @@ class MediaWorkflow:
             if not self._selected(radio):
                 raise RuntimeError("YouTube Studio did not confirm the audience choice.")
             if metadata["tags"]:
-                more = self._visible(page.get_by_text(re.compile(r"^Show more$", re.I)))
+                more = self._visible(dialog.get_by_text(re.compile(r"^Show more$", re.I)))
                 if more is not None:
                     more.click()
-                tags = self._visible(page.locator('input[aria-label*="tags" i], #tags-container input'))
+                tags = self._visible(dialog.locator('input[aria-label*="tags" i], #tags-container input'))
                 if tags is None:
                     raise RuntimeError("Could not find the YouTube tags field.")
                 tags.fill(", ".join(metadata["tags"]))
@@ -2120,7 +2342,7 @@ class MediaWorkflow:
             visibility_label = desired_visibility.capitalize()
 
             def find_visibility_choice():
-                choice = self._visible(page.locator(
+                choice = self._visible(dialog.locator(
                     f'#{self.visibility}-radio-button, '
                     f'[role="radio"][name="{desired_visibility}"], '
                     f'tp-yt-paper-radio-button[name="{desired_visibility}"], '
@@ -2129,12 +2351,12 @@ class MediaWorkflow:
                 ))
                 if choice is not None:
                     return choice
-                choice = self._visible(page.get_by_text(
+                choice = self._visible(dialog.get_by_text(
                     re.compile(rf"^{re.escape(visibility_label)}$", re.I)
                 ))
                 if choice is not None:
                     return choice
-                return self._visible_text(page.get_by_text(
+                return self._visible_text(dialog.get_by_text(
                     re.compile(rf"^{re.escape(visibility_label)}$", re.I)
                 ))
 
@@ -2145,23 +2367,57 @@ class MediaWorkflow:
                 if visibility_choice is not None:
                     break
                 force_next = False
-                nxt = self._visible(page.get_by_role("button", name=re.compile(r"^Next$", re.I)))
+                nxt = self._visible(dialog.get_by_role("button", name=re.compile(r"^Next$", re.I)))
                 if nxt is None:
-                    nxt = self._visible_text(page.get_by_text("Next", exact=True))
+                    nxt = self._visible_text(dialog.get_by_text("Next", exact=True))
                     force_next = nxt is not None
                 if nxt is None:
-                    candidate = page.get_by_text("Next", exact=True)
+                    candidate = dialog.get_by_text("Next", exact=True)
                     if candidate.count():
                         nxt = candidate.first
                         force_next = True
                 if nxt is None:
                     raise RuntimeError("YouTube Studio is waiting for an additional upload choice.")
+                previous_step = None
+                try:
+                    previous_step = dialog.locator('[aria-selected="true"], [selected]').first.get_attribute("id")
+                except Exception:
+                    pass
+                # Wait for Studio to enable Next.  Clicking while the details
+                # component is still committing metadata can silently advance
+                # with stale values or interrupt the upload.
+                next_deadline = time.monotonic() + 60
+                while time.monotonic() < next_deadline:
+                    try:
+                        if not nxt.is_disabled():
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                try:
+                    if nxt.is_disabled():
+                        raise RuntimeError("YouTube Studio Next remained disabled while advancing the upload.")
+                except Exception as exc:
+                    if "remained disabled" in str(exc):
+                        raise
                 if force_next:
                     nxt.click(force=True, timeout=120000)
                 else:
                     nxt.click(timeout=120000)
                 upload_stage("next", "Waiting for Studio to finish the current upload step before continuing.")
-                page.wait_for_timeout(2500)
+                # Confirm that the current step actually changed before the
+                # next action.  This prevents the fast-click loop that used to
+                # submit Details repeatedly while Studio was still repainting.
+                transition_deadline = time.monotonic() + 30
+                while time.monotonic() < transition_deadline:
+                    current_step = None
+                    try:
+                        current_step = dialog.locator('[aria-selected="true"], [selected]').first.get_attribute("id")
+                    except Exception:
+                        pass
+                    if current_step and current_step != previous_step:
+                        break
+                    page.wait_for_timeout(500)
             # Studio paints the visibility screen asynchronously after the
             # third Next click.  Querying only once here races that repaint
             # and used to report a valid draft as "Private not found".
@@ -2196,32 +2452,68 @@ class MediaWorkflow:
                     raise RuntimeError(
                         f"YouTube Studio did not confirm {self.visibility} visibility."
                     )
-            save = self._visible(page.get_by_role("button", name=re.compile(r"^(Save|Done)$", re.I)))
+            # Studio replaces the footer when the Visibility tab paints.  A
+            # Save locator captured before that repaint becomes a detached or
+            # hidden node; poll the dialog and reacquire the live button just
+            # before clicking it.
+            save = None
+            save_deadline = time.monotonic() + 60
+            while time.monotonic() < save_deadline and save is None:
+                save = self._visible(dialog.get_by_role("button", name=re.compile(r"^(Save|Done|Publish)$", re.I)))
+                if save is None:
+                    save = self._visible_text(dialog.get_by_text(re.compile(r"^(Save|Done|Publish)$", re.I), exact=True))
+                if save is None:
+                    candidate = dialog.get_by_text(re.compile(r"^(Save|Done|Publish)$", re.I), exact=True)
+                    if candidate.count():
+                        try:
+                            if candidate.first.is_visible() and candidate.first.is_enabled():
+                                save = candidate.first
+                        except Exception:
+                            pass
+                if save is None:
+                    page.wait_for_timeout(500)
             if save is None:
-                save = self._visible_text(page.get_by_text(re.compile(r"^(Save|Done)$", re.I), exact=True))
-            if save is None:
-                candidate = page.get_by_text(re.compile(r"^(Save|Done)$", re.I), exact=True)
-                if candidate.count():
-                    save = candidate.first
-            if save is None:
-                raise RuntimeError("YouTube Studio Save is not ready. Review the upload dialog.")
+                raise RuntimeError("YouTube Studio Save/Publish is not ready. Review the upload dialog.")
             before_save = getattr(self, "before_upload_save", None)
             if before_save is not None:
                 before_save(page, metadata)
             self._ensure_active()
             upload_stage("saving", "Submitting the completed metadata, thumbnail, audience, and public visibility.")
-            save.click(timeout=120000)
-            confirmation = page.get_by_text(re.compile(r"^(Video saved|Video uploaded|Changes saved)$", re.I))
+            # Re-check the current node once more immediately before the
+            # action; this avoids clicking a stale hidden footer after a tab
+            # transition.
+            live_save = self._visible(dialog.get_by_role("button", name=re.compile(r"^(Save|Done|Publish)$", re.I)))
+            if live_save is not None:
+                save = live_save
             try:
-                confirmation.first.wait_for(state="visible", timeout=120000)
+                save.click(timeout=120000)
             except Exception:
+                live_save = self._visible_text(dialog.get_by_text(re.compile(r"^(Save|Done|Publish)$", re.I), exact=True))
+                if live_save is None:
+                    raise
+                live_save.click(force=True, timeout=120000)
+            confirmation = page.get_by_text(
+                re.compile(r"^(Video saved|Video uploaded|Video published|Changes saved|Published)$", re.I)
+            )
+            confirmation_deadline = time.monotonic() + 120
+            confirmed = None
+            while time.monotonic() < confirmation_deadline:
+                confirmed = self._visible_text(confirmation)
+                if confirmed is not None:
+                    break
                 # Studio can navigate back to the dashboard before its short
                 # confirmation toast is painted. Verify the exact saved row
                 # instead of reporting a successful upload as a timeout.
+                if "/videos/upload" not in (page.url or ""):
+                    existing = find_saved_video()
+                    if existing:
+                        return existing
+                time.sleep(0.5)
+            if confirmed is None:
                 existing = find_saved_video()
                 if existing:
                     return existing
-                raise
+                raise TimeoutError("YouTube Studio did not confirm the upload save/publish action.")
             upload_stage("saved", "YouTube Studio confirmed the upload save.")
             return page.url
         try:
@@ -2230,6 +2522,7 @@ class MediaWorkflow:
             upload_failed(exc)
             raise
         self.manifest["upload_saved"] = True
+        self.manifest.pop("upload_error", None)
         self.manifest["studio_page"] = url
         self.manifest["upload_visibility"] = self.visibility
         self._save()
