@@ -4,6 +4,7 @@ import atexit
 import base64
 import json
 import re
+import shutil
 import threading
 import time
 import urllib.request
@@ -1081,6 +1082,12 @@ class MediaWorkflow:
                             if range_start != start:
                                 raise RuntimeError("Gemini returned a video range out of sequence.")
                             total = total_value
+                            available = shutil.disk_usage(destination.parent).free
+                            if available < (total - start) + (64 * 1024 * 1024):
+                                raise RuntimeError(
+                                    f"Not enough free disk space for the native Gemini video "
+                                    f"({available} bytes free, {total - start} bytes required)."
+                                )
                             expected = range_end - range_start + 1
                             data = bytearray()
                             remaining = expected
