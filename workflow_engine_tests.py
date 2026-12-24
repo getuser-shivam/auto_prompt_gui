@@ -162,15 +162,17 @@ class WorkflowResumeTests(unittest.TestCase):
             return "error: current step failed"
 
         engine.send_and_wait_fn = send
-        engine.on_workflow_done = lambda _workflow, status: (statuses.append(status), finished.set())
+        engine.on_workflow_done = lambda _workflow, status: (
+            statuses.append(status), finished.set() if status == "failed" else None
+        )
 
         engine.start(workflow)
         self.assertTrue(finished.wait(2.0))
         self.assertEqual(calls, ["step one"])
         self.assertEqual(statuses, ["failed"])
 
-    def test_completed_media_upload_can_stop_repeat_before_next_cycle(self):
-        """A terminal media upload must not enter the next timed cycle."""
+    def test_completed_media_upload_repeats_when_enabled(self):
+        """A successful media upload starts a fresh cycle when repeat is enabled."""
         workflow = Workflow("media-upload-repeat-test", steps=[WorkflowStep("Upload", "upload", delay_after=0)])
         engine = WorkflowEngine()
         engine.auto_retry_failed_steps = False
@@ -184,21 +186,21 @@ class WorkflowResumeTests(unittest.TestCase):
 
         def upload(_prompt):
             calls.append("upload")
-            # This mirrors the GUI's media step wrapper after Studio confirms
-            # the upload: disable the repeat before WorkflowEngine reaches its
-            # loop transition.
-            engine.loop_mode = False
+            if len(calls) == 2:
+                engine.cancel()
             return "Video uploaded public."
 
         engine.send_and_wait_fn = upload
         engine.on_loop_wait = lambda *_args: loop_wait_seen.set()
-        engine.on_workflow_done = lambda _workflow, status: (statuses.append(status), finished.set())
+        engine.on_workflow_done = lambda _workflow, status: (
+            statuses.append(status), finished.set() if status == "cancelled" else None
+        )
 
         engine.start(workflow)
         self.assertTrue(finished.wait(2.0))
-        self.assertEqual(calls, ["upload"])
-        self.assertEqual(statuses, ["completed"])
-        self.assertFalse(loop_wait_seen.is_set())
+        self.assertEqual(calls, ["upload", "upload"])
+        self.assertEqual(statuses, ["looping", "cancelled"])
+        self.assertTrue(loop_wait_seen.is_set())
 
     def test_retry_policy_can_keep_a_transient_quota_step_alive(self):
         workflow = Workflow("retry-policy-test", steps=[WorkflowStep("One", "step one", delay_after=0)])

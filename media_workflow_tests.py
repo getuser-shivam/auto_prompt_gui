@@ -240,6 +240,34 @@ class MediaTests(unittest.TestCase):
         }
         self.assertEqual(workflow._upload(), "https://studio.youtube.com/video/test-id/edit")
 
+    def test_cleanup_removes_retry_media_without_touching_audit_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("cleanup", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            generated = (
+                "video.mp4",
+                "thumbnail.jpg",
+                "thumbnail-retry.jpg",
+                "image-source-retry.png",
+                "video-retry.mp4",
+                "video.mp4.part",
+            )
+            for name in generated:
+                (workflow.run_dir / name).write_bytes(b"generated")
+            audit = workflow.run_dir / "description.txt"
+            audit.write_text("keep", encoding="utf-8")
+            workflow.manifest = {
+                "video": str(workflow.run_dir / "video.mp4"),
+                "thumbnail": str(workflow.run_dir / "thumbnail.jpg"),
+            }
+
+            workflow._cleanup_uploaded_media()
+
+            self.assertTrue(all(not (workflow.run_dir / name).exists() for name in generated))
+            self.assertTrue(audit.exists())
+            self.assertGreater(workflow.manifest["local_cleanup"]["free_bytes_after"], 0)
+
     def test_direct_saved_upload_clears_pending_auto_step(self):
         with tempfile.TemporaryDirectory() as folder:
             workflow = MediaWorkflow("saved-upload", gemini=GEMINI, youtube=YOUTUBE, output=folder)

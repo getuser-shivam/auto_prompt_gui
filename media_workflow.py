@@ -1816,22 +1816,27 @@ class MediaWorkflow:
             # for Studio's short toast.  On the next retry, adopt that visible
             # confirmation instead of reopening the details form or starting a
             # second upload.
-            published_marker = self._visible_text(page.get_by_text(
-                re.compile(r"^Video published$", re.I), exact=True
-            ))
-            if published_marker is not None:
-                video_link = self._visible(page.locator('a[href*="youtu.be/"]'))
-                href = video_link.get_attribute("href") if video_link is not None else ""
-                match = re.search(r"youtu\.be/([\w-]+)", href or "")
-                if match:
-                    video_id = match.group(1)
-                    self.manifest["youtube_video_id"] = video_id
-                    self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
-                    upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
-                    return f"https://studio.youtube.com/video/{video_id}/edit"
-            adopted = adopt_published_confirmation()
-            if adopted:
-                return adopted
+            # Only adopt a published confirmation while resuming this same
+            # manifest.  A repeat cycle deliberately starts a fresh manifest;
+            # reusing the previous cycle's toast would mark a new video as
+            # uploaded without sending its MP4.
+            if resuming_upload:
+                published_marker = self._visible_text(page.get_by_text(
+                    re.compile(r"^Video published$", re.I), exact=True
+                ))
+                if published_marker is not None:
+                    video_link = self._visible(page.locator('a[href*="youtu.be/"]'))
+                    href = video_link.get_attribute("href") if video_link is not None else ""
+                    match = re.search(r"youtu\.be/([\w-]+)", href or "")
+                    if match:
+                        video_id = match.group(1)
+                        self.manifest["youtube_video_id"] = video_id
+                        self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                        upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
+                        return f"https://studio.youtube.com/video/{video_id}/edit"
+                adopted = adopt_published_confirmation()
+                if adopted:
+                    return adopted
             if not channel_id(page.url):
                 page.wait_for_url(re.compile(r"https://studio\.youtube\.com/channel/UC[\w-]{22}"), timeout=30000)
             actual = channel_id(page.url)
@@ -2024,6 +2029,20 @@ class MediaWorkflow:
                         ))) is None
                     )
                 )
+            if not resuming_upload and "/videos/upload" in (page.url or ""):
+                # A previous cycle may have left Studio's publish dialog open.
+                # Navigate to the content page before Create → Upload videos so
+                # the new cycle cannot reuse that completed draft or its file
+                # inputs.  The authenticated browser stays open and is reused.
+                content_url = f"https://studio.youtube.com/channel/{actual}/videos"
+                try:
+                    page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(1500)
+                except Exception as exc:
+                    if "interrupted by another navigation" not in str(exc):
+                        raise
+                    page.wait_for_load_state("domcontentloaded", timeout=30000)
+                upload_modal_open = False
             if resuming_upload and not upload_modal_open:
                 # If the browser closed after the file transfer, Studio keeps
                 # the item as the newest private Draft.  Reopen that draft
@@ -2551,7 +2570,21 @@ class MediaWorkflow:
         # These names are produced only by the media downloader/thumbnail
         # preparer.  Do not use a broad recursive glob: user-supplied files in
         # the configured output folder must never be touched.
-        for pattern in ("image-source*", "thumbnail-source*", "video-*.mp4", "video-*.webm", "video-*.mov"):
+        for pattern in (
+            "image-source*",
+            "thumbnail-source*",
+            # Retries can leave older normalized thumbnails beside the one
+            # referenced by the manifest.  They are generated inside this run
+            # folder, so remove them only after the confirmed Studio save.
+            "thumbnail-*.jpg",
+            "thumbnail-*.jpeg",
+            "thumbnail-*.png",
+            "thumbnail-*.webp",
+            "video-*.mp4",
+            "video-*.webm",
+            "video-*.mov",
+            "*.part",
+        ):
             candidates.update(run_dir.glob(pattern))
         removed, errors = [], []
         for candidate in sorted(candidates, key=lambda path: str(path)):
@@ -2563,11 +2596,17 @@ class MediaWorkflow:
                 removed.append(path.name)
             except OSError as exc:
                 errors.append(f"{candidate.name}: {exc}")
+        try:
+            free_bytes = shutil.disk_usage(run_dir).free
+        except OSError:
+            free_bytes = None
         self.manifest["local_cleanup"] = {
             "completed_at": datetime.now().isoformat(timespec="seconds"),
             "removed": removed,
             "errors": errors,
         }
+        if free_bytes is not None:
+            self.manifest["local_cleanup"]["free_bytes_after"] = free_bytes
         self._save()
         if removed:
             self.status("cleanup", f"Removed {len(removed)} generated media file(s) after the confirmed upload.")

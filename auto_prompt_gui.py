@@ -2456,28 +2456,16 @@ class AutoPromptGUI:
 
             engine.retry_failed_step_fn = media_retry_policy
 
-            def execute_media_step_once(step, prompt, *, _bridge=bridge, _engine=engine, _wf_name=wf_name):
-                """Execute one media step and stop a repeat after a confirmed upload.
+            def execute_media_step_once(step, prompt, *, _bridge=bridge):
+                """Execute one media step and preserve the user's repeat choice.
 
-                A media workflow is a production pipeline, not a polling job.  The
-                previous implementation left ``loop_mode`` enabled after the final
-                step uploaded successfully, so the two-minute repeat timer started
-                a second production cycle (and could then fail on quota/fallback).
-                The upload is the terminal side effect for this run; keep the
-                user's repeat preference for future manual starts, but never begin
-                another cycle from the same successful run.
+                ``WorkflowEngine`` resets the step history and calls the media
+                bridge's ``begin(resume=False)`` before the next cycle.  The
+                previous wrapper disabled ``loop_mode`` as soon as Step 26
+                uploaded, so a checked Repeat workflow could never start the
+                next production run.
                 """
-                result = _bridge.execute_media_step(step, prompt, final=step is last_media_step)
-                media = getattr(_bridge, "_media_workflow", None)
-                if media is not None and media.manifest.get("upload_saved"):
-                    _engine.loop_mode = False
-                    self.root.after(
-                        0,
-                        self._log,
-                        f"[{_wf_name}] Upload confirmed; stopping the repeat timer so this video is not produced twice.",
-                        "success",
-                    )
-                return result
+                return _bridge.execute_media_step(step, prompt, final=step is last_media_step)
 
             engine.step_execute_fn = execute_media_step_once
         else:
@@ -2560,21 +2548,6 @@ class AutoPromptGUI:
 
         # Update loop and stop settings
         engine.loop_mode = self._loop_var.get()
-        # A media workflow ending in upload is a complete production lifecycle,
-        # not a polling job.  Never start another script/render/upload cycle
-        # after the final Studio save, even when an old Repeat setting was
-        # persisted.  The user can explicitly start a fresh run later.
-        enabled_media_steps = [step for step in self._active_workflow.steps if step.enabled]
-        terminal_media_step = enabled_media_steps[-1] if enabled_media_steps else None
-        if (
-            editor_key in MEDIA_EDITORS
-            and terminal_media_step is not None
-            and infer_media_step(terminal_media_step.prompt) == "upload"
-        ):
-            engine.loop_mode = False
-            if self._loop_var.get():
-                self._loop_var.set(False)
-            self._log("One-shot media upload selected: Repeat workflow disabled for this run.", "info")
         engine._steps_since_last_stop = 0
         try:
             mins = float(self._loop_interval_var.get())
