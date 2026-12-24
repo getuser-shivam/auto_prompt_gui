@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,13 +20,94 @@ GEMINI = "https://gemini.google.com/app/mock"
 
 class LocalMediaWorkflow(MediaWorkflow):
     def _call(self, fn, timeout=90, service="gemini"):
-        return fn(SimpleNamespace(pages=self.test_pages))
+        # Mirror the small part of PlaywrightWorker used by media upload:
+        # the production path searches authenticated contexts for a Studio
+        # draft editor before falling back to the remembered page.
+        context = next(iter(self.test_pages.values())).context
+        browser = SimpleNamespace(contexts=[context])
+        return fn(SimpleNamespace(pages=self.test_pages, browser=browser))
 
     def _page(self, worker, service, open_page=False):
         return worker.pages[service]
 
 
 class MediaTests(unittest.TestCase):
+    def test_wait_refreshes_gemini_state_without_resubmitting(self):
+        class Composer:
+            def __init__(self):
+                self.fills = []
+                self.presses = []
+
+            def get_attribute(self, name):
+                return "true" if name == "contenteditable" else None
+
+            def inner_text(self):
+                return ""
+
+            def fill(self, value):
+                self.fills.append(value)
+
+            def press(self, key):
+                self.presses.append(key)
+
+        class Page:
+            def __init__(self):
+                self.reloads = 0
+
+            def get_by_role(self, *args, **kwargs):
+                return object()
+
+            def get_by_text(self, *args, **kwargs):
+                return Locator()
+
+            def locator(self, *args, **kwargs):
+                return object()
+
+            def reload(self, **kwargs):
+                self.reloads += 1
+
+            @property
+            def url(self):
+                return GEMINI
+
+        class Locator:
+            def all(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch(
+            "media_workflow.MEDIA_REFRESH_INTERVAL", 0
+        ):
+            workflow = MediaWorkflow("refresh", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.begin()
+            page = Page()
+            composer = Composer()
+            calls = []
+            worker = SimpleNamespace(pages={"refresh:media:gemini": page}, browser=None)
+
+            workflow._page = lambda current, service, open_page=False: page
+            workflow._composer = lambda current: composer
+            workflow._stop_visible = lambda current: False
+            workflow._select_model = lambda current: None
+            workflow._snapshot = lambda current: {"text": "", "media": [], "count": 0}
+            workflow._artifact_count = lambda current, kind: 0
+            workflow._elicitation_visible = lambda current: False
+            workflow._visible = lambda locator: None
+
+            def call(fn, timeout=90, service="gemini"):
+                if fn.__name__ == "refresh_state":
+                    calls.append("refresh")
+                    result = fn(worker)
+                    workflow.cancel.set()
+                    return result
+                return fn(worker)
+
+            workflow._call = call
+            with self.assertRaisesRegex(RuntimeError, "cancelled or timed out"):
+                workflow._send("Create the images")
+            self.assertEqual(calls, ["refresh"])
+            self.assertEqual(page.reloads, 1)
+            self.assertEqual(composer.fills, ["Create the images"])
+
     def test_media_browser_selection(self):
         edge = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Edge")
         chrome = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Chrome")
@@ -33,6 +115,25 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(chrome.browser, "Chrome")
         with self.assertRaises(ValueError):
             MediaWorkflow("test", browser="Unknown")
+
+    def test_quota_banner_is_not_treated_as_an_active_generation(self):
+        class Notice:
+            def inner_text(self):
+                return "Limit reached · Resets 4:37 PM"
+
+        class Page:
+            def get_by_text(self, *args, **kwargs):
+                return object()
+
+        with mock.patch.object(MediaWorkflow, "_visible", staticmethod(lambda locator: Notice())):
+            self.assertEqual(
+                MediaWorkflow._quota_notice(Page()),
+                "Limit reached · Resets 4:37 PM",
+            )
+        self.assertFalse(MediaWorkflow._quota_applies(None))
+        self.assertFalse(MediaWorkflow._quota_applies("prompt"))
+        self.assertTrue(MediaWorkflow._quota_applies("image"))
+        self.assertTrue(MediaWorkflow._quota_applies("video"))
 
     def test_validation_and_serialization(self):
         self.assertEqual(media_url(GEMINI, "gemini"), GEMINI)
@@ -46,7 +147,56 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(infer_media_step("Create a script for a new video"), "script")
         self.assertEqual(infer_media_step("Create the images"), "image")
         self.assertEqual(infer_media_step("Create the video and thumbnail"), "video")
+        self.assertEqual(
+            infer_media_step(
+                "Step 10: Export the final documentary – render highest available with polished sound design."
+            ),
+            "video",
+        )
         self.assertEqual(infer_media_step("Upload the video"), "upload")
+        self.assertEqual(infer_media_step("Review shaky frames and suggest image effects"), "prompt")
+        self.assertEqual(
+            infer_media_step(
+                "Conduct full video validation: verify complete narration, synchronized visuals, "
+                "and no black or frozen frames."
+            ),
+            "prompt",
+        )
+        self.assertEqual(
+            infer_media_step(
+                "Step 4: Apply cinematic motion to each static image – assign appropriate camera moves."
+            ),
+            "prompt",
+        )
+        self.assertTrue(
+            MediaWorkflow._same_gemini_chat(
+                "https://gemini.google.com/app/7351b2a64d283bd0?pli=1",
+                "https://gemini.google.com/app/7351b2a64d283bd0",
+            )
+        )
+        self.assertTrue(
+            MediaWorkflow._same_gemini_chat(
+                "https://gemini.google.com/app/7351b2a64d283bd0",
+                "https://gemini.google.com/u/0/app/7351b2a64d283bd0?pli=1",
+            )
+        )
+        self.assertTrue(
+            MediaWorkflow._same_media_url(
+                "https://studio.youtube.com/",
+                "https://studio.youtube.com/channel/UC" + "a" * 22,
+                "youtube",
+            )
+        )
+        self.assertFalse(
+            MediaWorkflow._same_media_url(
+                "https://studio.youtube.com/channel/UC" + "a" * 22,
+                "https://studio.youtube.com/channel/UC" + "b" * 22,
+                "youtube",
+            )
+        )
+        self.assertEqual(MediaWorkflow._model_alias("Neon"), "Neon")
+        self.assertEqual(MediaWorkflow._model_alias("Deeper analysis · Limit resets 4:37 PM"), "Neon")
+        self.assertEqual(MediaWorkflow._model_alias("Everyday help · Helium"), "Helium")
 
     def test_engine_dispatches_actions_in_order(self):
         engine = WorkflowEngine()
@@ -61,6 +211,119 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(engine.is_running)
         self.assertEqual(seen, [("Script", "write"), ("Video", "render")])
 
+    def test_resume_migrates_generic_youtube_home_to_configured_channel(self):
+        channel_url = "https://studio.youtube.com/channel/UC" + "a" * 22
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            run_dir = root / "run-1"
+            run_dir.mkdir()
+            (root / "latest.json").write_text(json.dumps({"run": "run-1"}), encoding="utf-8")
+            (run_dir / "manifest.json").write_text(
+                json.dumps({"gemini_url": GEMINI, "youtube_url": "https://studio.youtube.com/"}),
+                encoding="utf-8",
+            )
+            workflow = MediaWorkflow("resume", gemini=GEMINI, youtube=channel_url, output=folder)
+            workflow.begin(resume=True)
+            self.assertEqual(workflow.manifest["youtube_url"], channel_url)
+
+    def test_saved_upload_resume_is_idempotent(self):
+        workflow = MediaWorkflow("saved-upload", gemini=GEMINI, youtube=YOUTUBE)
+        workflow.manifest = {
+            "upload_saved": True,
+            "studio_page": "https://studio.youtube.com/video/test-id/edit",
+            "youtube_video_url": "https://youtu.be/test-id",
+            "local_cleanup": {"removed": ["video.mp4", "thumbnail.jpg"]},
+        }
+        self.assertEqual(workflow._upload(), "https://studio.youtube.com/video/test-id/edit")
+
+    def test_direct_saved_upload_clears_pending_auto_step(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("saved-upload", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            workflow.manifest = {
+                "upload_saved": True,
+                "studio_page": "https://studio.youtube.com/video/test-id/edit",
+                "auto_step": {"kind": "upload", "prompt": "upload privately"},
+                "local_cleanup": {"removed": ["video.mp4", "thumbnail.jpg"]},
+            }
+            result = workflow.execute("upload", "")
+            self.assertEqual(result, workflow.manifest["studio_page"])
+            self.assertNotIn("auto_step", workflow.manifest)
+
+    def test_step26_runs_finish_lifecycle_before_studio_upload(self):
+        """The separate YouTube-routed Step 26 must prepare metadata/thumb first."""
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("step26", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            workflow.manifest = {"video": str(workflow.run_dir / "video.mp4")}
+            calls = []
+
+            def finish(state):
+                calls.append(state)
+                workflow.manifest["upload_saved"] = True
+                workflow.manifest["studio_page"] = "https://studio.youtube.com/video/test-id/edit"
+
+            with mock.patch.object(workflow, "_finish_video", side_effect=finish) as finish_mock, \
+                 mock.patch.object(workflow, "_upload", return_value="saved") as upload_mock:
+                result = workflow.execute_auto(
+                    "Upload the completed native 1920x1080 MP4 to YouTube Studio.",
+                    final=True,
+                    service="youtube",
+                )
+            self.assertEqual(result, "Video uploaded privately.")
+            finish_mock.assert_called_once()
+            upload_mock.assert_not_called()
+            self.assertNotIn("auto_step", workflow.manifest)
+
+    def test_pending_classifier_correction_migrates_same_step(self):
+        prompt = "Step 4: Apply cinematic motion to each static image – assign appropriate camera moves."
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("migration", gemini=GEMINI, output=folder)
+            workflow.begin()
+            workflow.manifest["auto_step"] = {"prompt": prompt, "kind": "image"}
+            workflow.manifest["pending"] = {"prompt": prompt, "before": {"text": "", "media": [], "count": 0}, "url": GEMINI}
+            with mock.patch.object(workflow, "_send", return_value=("done", {"text": "done"})) as send:
+                self.assertEqual(workflow.execute_auto(prompt), "Gemini prompt step completed.")
+            send.assert_called_once_with(prompt, expected=None)
+            self.assertNotIn("auto_step", workflow.manifest)
+
+    def test_final_export_cannot_complete_without_a_video_artifact(self):
+        prompt = "Step 10: Export the final documentary and render the highest available master."
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("final-gate", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.begin()
+            with mock.patch.object(workflow, "_send", return_value=("Export complete", {"text": "Export complete"})), \
+                 mock.patch.object(workflow, "_download"), \
+                 mock.patch.object(workflow, "_call", return_value=0):
+                with self.assertRaisesRegex(RuntimeError, "without a downloadable video"):
+                    workflow.execute_auto(prompt, final=True)
+            self.assertIn("auto_step", workflow.manifest)
+
+    def test_snapshot_tolerates_gemini_dom_replacement(self):
+        class Locator:
+            def count(self):
+                return 1
+
+            def evaluate_all(self, *_args, **_kwargs):
+                raise RuntimeError("detached during render")
+
+        class Response(Locator):
+            def inner_text(self, **_kwargs):
+                raise RuntimeError("node was replaced")
+
+            def locator(self, *_args):
+                return Locator()
+
+        class Page:
+            def locator(self, *_args):
+                return Locator()
+
+        workflow = MediaWorkflow("snapshot", gemini=GEMINI, youtube=YOUTUBE)
+        with mock.patch.object(workflow, "_response", return_value=Response()):
+            self.assertEqual(workflow._snapshot(Page()), {"text": "", "media": [], "count": 1})
+
     def test_local_browser_lifecycle(self):
         from PIL import Image
         from playwright.sync_api import sync_playwright
@@ -69,7 +332,7 @@ class MediaTests(unittest.TestCase):
         Image.new("RGB", (800, 450), "navy").save(image, format="PNG")
         encoded = base64.b64encode(image.getvalue()).decode()
         gemini_html = """
-        <textarea placeholder="Enter a prompt"></textarea><button id="send">Send</button>
+        <textarea placeholder="Enter a prompt">stale draft from a previous run</textarea><button id="send">Send</button>
         <div id="responses"></div>
         <script>
         const png = 'data:image/png;base64,IMAGE_DATA';
@@ -93,8 +356,8 @@ class MediaTests(unittest.TestCase):
             };
           } else if (prompt.includes('script')) {
             response.textContent = 'Script completed';
-          } else if (prompt.includes('video')) {
-            response.innerHTML = '<video width="400" height="220"></video><button>Download video</button>';
+          } else if (prompt.includes('video') || prompt.includes('documentary')) {
+            response.innerHTML = '<video width="400" height="220"></video><button aria-label="Download video">Download video</button>';
             response.querySelector('button').onclick = () => download('video.mp4', 'video data', 'video/mp4');
           } else { response.textContent = 'Script completed'; }
           document.querySelector('#responses').append(response);
@@ -136,15 +399,25 @@ class MediaTests(unittest.TestCase):
             workflow.test_pages = pages
             workflow.begin()
             workflow.execute_auto("Create a script for a new video")
+            self.assertEqual(workflow.manifest["discarded_draft"], "stale draft from a previous run")
             workflow.execute_auto("Create the images")
-            workflow.execute_auto("Create the video", final=True)
+            workflow.execute_auto(
+                "Step 10: Export the final documentary – render highest available with polished sound design.",
+                final=True,
+            )
             self.assertTrue(workflow.manifest["upload_saved"])
             self.assertEqual(workflow.manifest["metadata"]["title"], "Test title")
-            self.assertTrue(Path(workflow.manifest["thumbnail"]).is_file())
-            self.assertTrue(Path(workflow.manifest["video"]).is_file())
+            self.assertFalse(Path(workflow.manifest["thumbnail"]).exists())
+            self.assertFalse(Path(workflow.manifest["video"]).exists())
+            self.assertIn("thumbnail.jpg", workflow.manifest["local_cleanup"]["removed"])
+            self.assertIn("video.mp4", workflow.manifest["local_cleanup"]["removed"])
             self.assertEqual(pages["youtube"].locator("#title-textarea #textbox").inner_text(), "Test title")
-            with self.assertRaisesRegex(RuntimeError, "already started"):
-                workflow.execute("upload", "")
+            # Replaying Step 26 after Studio already saved the private video
+            # is a no-op success, never a duplicate upload or a retry loop.
+            self.assertEqual(
+                workflow.execute("upload", ""),
+                workflow.manifest["studio_page"],
+            )
             resumed = LocalMediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, output=folder)
             resumed.begin(resume=True)
             self.assertTrue(resumed.manifest["upload_saved"])

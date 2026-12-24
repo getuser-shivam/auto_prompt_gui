@@ -9,12 +9,17 @@ import time
 import threading
 import copy
 import os
+import hashlib
 from pathlib import Path
 from typing import Dict, List, Optional, Callable, Any
 from datetime import datetime
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Several workflow engines can be active at once in the GUI.  Keep checkpoint
+# updates atomic when two engines write the shared sidecar at the same time.
+_CHECKPOINT_FILE_LOCK = threading.Lock()
 
 
 class WorkflowStep:
@@ -122,6 +127,7 @@ class WorkflowEngine:
         self._current_step_index: int = -1
         self._resume_workflow: Optional[Workflow] = None
         self._resume_step_index: Optional[int] = None
+        self._resume_status: str = ""
         self._start_step_index: int = 0
         self._running = False
         self._paused = False
@@ -130,6 +136,11 @@ class WorkflowEngine:
         self._pause_event = threading.Event()
         self._pause_event.set()  # not paused initially
         self._thread: Optional[threading.Thread] = None
+
+        # Optional on-disk resume checkpoint.  The workflow definition remains
+        # in its normal JSON file; this sidecar contains only the unfinished
+        # step so closing/reopening the app never replays completed prompts.
+        self._checkpoint_path: Optional[Path] = None
 
         # Step execution and retry metrics
         self.step_retry_limit: int = 3
@@ -167,6 +178,10 @@ class WorkflowEngine:
         self.send_and_wait_fn: Optional[Callable[[str], str]] = None
         self.step_execute_fn = None
         self.on_repeat_start = None
+        # Optional target-specific retry policy.  Returning True overrides the
+        # normal retry cap so long-running providers can keep waiting without
+        # abandoning a workflow at a transient failure.
+        self.retry_failed_step_fn: Optional[Callable[[int, WorkflowStep, str], bool]] = None
 
         self.on_loop_wait: Optional[Callable[[float], None]] = None
 
@@ -243,9 +258,154 @@ class WorkflowEngine:
     @property
     def resume_step_index(self) -> Optional[int]:
         """Failed step to resume, if this engine still holds a failed run."""
-        if self._resume_workflow is self._current_workflow:
+        # Before a run starts there is no current workflow yet, but a restored
+        # checkpoint still needs to make the Run button read "Resume".
+        if self._resume_step_index is not None and (
+            self._current_workflow is None or self._resume_workflow is self._current_workflow
+        ):
             return self._resume_step_index
         return None
+
+    @property
+    def resume_status(self) -> str:
+        """Why a resume boundary exists (failed, interrupted, stopped, etc.)."""
+        return self._resume_status
+
+    @staticmethod
+    def _checkpoint_signature(step: WorkflowStep) -> str:
+        payload = f"{step.name}\n{step.prompt}".encode("utf-8", errors="replace")
+        return hashlib.sha256(payload).hexdigest()
+
+    def set_checkpoint_path(self, path, workflow: Optional[Workflow] = None) -> Optional[int]:
+        """Attach the shared checkpoint sidecar and restore ``workflow`` if present."""
+        self._checkpoint_path = Path(path).expanduser()
+        if workflow is not None:
+            return self.restore_checkpoint(workflow)
+        return None
+
+    def _read_checkpoints(self) -> dict:
+        if self._checkpoint_path is None or not self._checkpoint_path.exists():
+            return {}
+        try:
+            with self._checkpoint_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Could not read workflow checkpoints: %s", exc)
+            return {}
+
+    def _write_checkpoints(self, data: dict):
+        if self._checkpoint_path is None:
+            return
+        path = self._checkpoint_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = path.with_suffix(path.suffix + ".tmp")
+        with pending.open("w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+        pending.replace(path)
+
+    def _persist_checkpoint(self, workflow: Workflow, step_index: int, status: str = "running"):
+        """Persist the exact next step to execute, if a checkpoint store is configured."""
+        if self._checkpoint_path is None or not workflow or not (0 <= step_index < len(workflow.steps)):
+            return
+        step = workflow.steps[step_index]
+        record = {
+            "workflow_name": workflow.name,
+            "step_index": step_index,
+            "step_name": step.name,
+            "prompt_signature": self._checkpoint_signature(step),
+            "status": status,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        try:
+            with _CHECKPOINT_FILE_LOCK:
+                checkpoints = self._read_checkpoints()
+                checkpoints[workflow.name] = record
+                self._write_checkpoints(checkpoints)
+        except OSError as exc:
+            logger.warning("Could not persist workflow checkpoint: %s", exc)
+
+    def _clear_checkpoint(self, workflow: Optional[Workflow] = None):
+        if self._checkpoint_path is None:
+            return
+        name = workflow.name if workflow is not None else (
+            self._resume_workflow.name if self._resume_workflow is not None else None
+        )
+        if not name:
+            return
+        try:
+            with _CHECKPOINT_FILE_LOCK:
+                checkpoints = self._read_checkpoints()
+                if name in checkpoints:
+                    checkpoints.pop(name, None)
+                    if checkpoints:
+                        self._write_checkpoints(checkpoints)
+                    else:
+                        try:
+                            self._checkpoint_path.unlink(missing_ok=True)
+                        except TypeError:  # Python 3.8 compatibility
+                            if self._checkpoint_path.exists():
+                                self._checkpoint_path.unlink()
+        except OSError as exc:
+            logger.warning("Could not clear workflow checkpoint: %s", exc)
+
+    def restore_checkpoint(self, workflow: Workflow) -> Optional[int]:
+        """Restore a valid sidecar checkpoint, discarding stale edited entries."""
+        self._resume_workflow = None
+        self._resume_step_index = None
+        self._resume_status = ""
+        record = self._read_checkpoints().get(workflow.name)
+        if not isinstance(record, dict):
+            return None
+        try:
+            index = int(record.get("step_index"))
+        except (TypeError, ValueError):
+            self._clear_checkpoint(workflow)
+            return None
+        if not (0 <= index < len(workflow.steps)):
+            self._clear_checkpoint(workflow)
+            return None
+        step = workflow.steps[index]
+        if record.get("step_name") != step.name or record.get("prompt_signature") != self._checkpoint_signature(step):
+            logger.info("Discarding stale checkpoint for '%s' because the step was edited or reordered.", workflow.name)
+            self._clear_checkpoint(workflow)
+            return None
+        self._resume_workflow = workflow
+        self._resume_step_index = index
+        self._resume_status = str(record.get("status") or "interrupted")
+        return index
+
+    def save_resume_checkpoint(self, workflow: Workflow, step_index: int, status: str = "recovered") -> bool:
+        """Install a validated checkpoint discovered by an integration (for example media manifest recovery)."""
+        if not (0 <= step_index < len(workflow.steps)):
+            return False
+        self._resume_workflow = workflow
+        self._resume_step_index = step_index
+        self._resume_status = status
+        self._persist_checkpoint(workflow, step_index, status)
+        return True
+
+    def checkpoint_before_shutdown(self):
+        """Save the active step before the GUI is destroyed or the process exits."""
+        workflow = self._current_workflow or self._resume_workflow
+        if workflow is None:
+            return
+        # If a completed step is paused at the boundary, `_resume_step_index`
+        # already points at the next prompt and must win.  During an active
+        # prompt, use the running step so an interrupted send is retried.
+        current_valid = 0 <= self._current_step_index < len(workflow.steps)
+        current_running = current_valid and workflow.steps[self._current_step_index].status == "running"
+        if current_running:
+            index = self._current_step_index
+        else:
+            index = self._resume_step_index
+            if not (index is not None and 0 <= index < len(workflow.steps)):
+                index = self._current_step_index
+        if index is not None and 0 <= index < len(workflow.steps):
+            self._persist_checkpoint(workflow, index, "interrupted")
+            self._resume_workflow = workflow
+            self._resume_step_index = index
+            self._resume_status = "interrupted"
 
     def start(self, workflow: Workflow):
         """Start executing a workflow in a background thread"""
@@ -278,16 +438,57 @@ class WorkflowEngine:
         else:
             self._resume_workflow = None
             self._resume_step_index = None
-            # A new run starts at step 1 and clears old run state.
-            for step in workflow.steps:
-                step.status = "pending"
-                step.result = ""
-                step.started_at = None
-                step.completed_at = None
-                step.retry_count = 0
+            self._resume_status = ""
+            self._clear_checkpoint(workflow)
+            # A new run starts at step 1 and clears old run state, including
+            # the per-step badges from a previous run/cycle.  Resume is the
+            # only path that intentionally preserves completed-step history.
+            self._reset_step_history(workflow)
+            self.total_steps_executed = 0
+            self.total_steps_succeeded = 0
+            self.total_steps_failed = 0
+            self.total_step_retries = 0
 
         self._thread = threading.Thread(target=self._run_workflow, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _reset_step_history(workflow: Workflow):
+        """Clear transient state and per-run counters for every workflow step."""
+        for step in workflow.steps:
+            step.status = "pending"
+            step.result = ""
+            step.started_at = None
+            step.completed_at = None
+            step.success_count = 0
+            step.failure_count = 0
+            step.retry_count = 0
+            step.last_error = None
+
+    def reset_steps(self, workflow: Optional[Workflow] = None) -> bool:
+        """Explicitly start the selected workflow with clean step history.
+
+        This is intentionally unavailable while a run is active.  A running
+        workflow must be stopped first so a reset cannot erase the checkpoint
+        for the prompt currently being sent.
+        """
+        if self._running:
+            return False
+        target = workflow or self._current_workflow or self._resume_workflow
+        if target is None:
+            return False
+        self._reset_step_history(target)
+        self.total_steps_executed = 0
+        self.total_steps_succeeded = 0
+        self.total_steps_failed = 0
+        self.total_step_retries = 0
+        self._resume_workflow = None
+        self._resume_step_index = None
+        self._resume_status = ""
+        self._start_step_index = 0
+        self._current_step_index = -1
+        self._clear_checkpoint(target)
+        return True
 
     def pause(self):
         """Pause the current workflow"""
@@ -351,6 +552,10 @@ class WorkflowEngine:
                     self._current_step_index = i
                     step.status = "running"
                     step.started_at = datetime.now()
+                    # Write before sending anything.  If the app is closed or
+                    # the browser disappears during a long generation, Resume
+                    # returns to this exact prompt rather than step 1.
+                    self._persist_checkpoint(workflow, i, "running")
 
                     if self.on_step_start:
                         try:
@@ -404,17 +609,28 @@ class WorkflowEngine:
                         step.last_error = result
                         logger.warning(f"Step {i + 1} ({step.name}) FAILED: {result}")
 
-                        # Don't blindly resubmit usage-limited prompts: the provider
-                        # must first expose another model or its quota must reset.
+                        # Providers such as Gemini can cancel a long generation
+                        # after the browser has refreshed.  A target-specific
+                        # policy may keep that exact step pending and retry it;
+                        # ordinary editors retain the bounded retry behavior.
                         usage_limited = self.is_usage_limit_failure(result)
                         editor_target_failure = self.is_editor_target_failure(result)
+                        retry_override = False
+                        if self.retry_failed_step_fn:
+                            try:
+                                retry_override = bool(self.retry_failed_step_fn(i, step, result))
+                            except Exception:
+                                retry_override = False
                         retry_allowed = (
-                            self.auto_retry_failed_steps
-                            and not usage_limited
-                            and not editor_target_failure
-                            and step.retry_count < self.step_retry_limit
+                            retry_override
+                            or (
+                                self.auto_retry_failed_steps
+                                and not usage_limited
+                                and not editor_target_failure
+                                and step.retry_count < self.step_retry_limit
+                            )
                         )
-                        if self.auto_retry_failed_steps and usage_limited:
+                        if self.auto_retry_failed_steps and usage_limited and not retry_override:
                             logger.warning(
                                 "Step %s was not auto-retried because the provider reported a quota/rate limit.",
                                 i + 1,
@@ -429,11 +645,17 @@ class WorkflowEngine:
                         if retry_allowed:
                             step.retry_count += 1
                             self.total_step_retries += 1
-                            logger.info(f"🔄 Retrying Step {i + 1} (Attempt {step.retry_count}/{self.step_retry_limit})...")
+                            retry_limit = 0 if retry_override else self.step_retry_limit
+                            attempt_text = (
+                                f"Attempt {step.retry_count} (automatic)"
+                                if retry_override else
+                                f"Attempt {step.retry_count}/{retry_limit}"
+                            )
+                            logger.info(f"🔄 Retrying Step {i + 1} ({attempt_text})...")
 
                             if self.on_step_retry:
                                 try:
-                                    self.on_step_retry(i, step, step.retry_count, self.step_retry_limit, result)
+                                    self.on_step_retry(i, step, step.retry_count, retry_limit, result)
                                 except Exception:
                                     pass
 
@@ -453,6 +675,8 @@ class WorkflowEngine:
                             step.completed_at = datetime.now()
                             self._resume_workflow = workflow
                             self._resume_step_index = i
+                            self._resume_status = "failed"
+                            self._persist_checkpoint(workflow, i, "failed")
 
                             if self.on_error:
                                 try:
@@ -478,6 +702,19 @@ class WorkflowEngine:
                                 self.on_step_complete(i, step, result)
                             except Exception:
                                 pass
+
+                        # The next prompt is the resume boundary.  Persist it
+                        # even during normal execution so a shutdown during a
+                        # cooldown or browser refresh does not repeat work.
+                        next_index = next((
+                            candidate_index for candidate_index, candidate in enumerate(workflow.steps[i + 1:], i + 1)
+                            if candidate.enabled
+                        ), None)
+                        if next_index is not None:
+                            self._resume_workflow = workflow
+                            self._resume_step_index = next_index
+                            self._resume_status = "ready"
+                            self._persist_checkpoint(workflow, next_index, "ready")
 
                         # The checkpoint is based on successfully completed
                         # prompts, and pauses at the boundary before another
@@ -541,16 +778,19 @@ class WorkflowEngine:
                 if self._cancel_requested or not self.loop_mode:
                     break
                 
-                # Handle Looping
+                # Handle Looping.  Each cycle has independent step badges and
+                # counters; never carry successes/failures from the prior pass.
+                self._reset_step_history(workflow)
+                self.total_steps_executed = 0
+                self.total_steps_succeeded = 0
+                self.total_steps_failed = 0
+                self.total_step_retries = 0
                 if self.on_workflow_done:
                     try:
                         self.on_workflow_done(workflow, "looping")
                     except Exception:
                         pass
                 
-                # Reset steps for next run
-                for step in workflow.steps:
-                    step.status = "pending"
                 self._start_step_index = 0
                 
                 # Wait for interval
@@ -579,13 +819,28 @@ class WorkflowEngine:
                 if 0 <= self._current_step_index < len(workflow.steps):
                     self._resume_workflow = workflow
                     self._resume_step_index = self._current_step_index
+                    self._resume_status = "interrupted"
+                    self._persist_checkpoint(workflow, self._current_step_index, "interrupted")
                 break
 
         # Final completion
         status = "cancelled" if self._cancel_requested else (workflow_error or ("failed" if workflow_failed else "completed"))
-        if status in ("completed", "cancelled"):
+        if status == "completed":
+            self._clear_checkpoint(workflow)
             self._resume_workflow = None
             self._resume_step_index = None
+            self._resume_status = ""
+        elif status == "cancelled":
+            # A user stop is resumable too.  Keep the last persisted boundary
+            # (or the active step if cancellation happened mid-prompt).
+            checkpoint_index = self._resume_step_index
+            if checkpoint_index is None and 0 <= self._current_step_index < len(workflow.steps):
+                checkpoint_index = self._current_step_index
+            if checkpoint_index is not None:
+                self._resume_workflow = workflow
+                self._resume_step_index = checkpoint_index
+                self._resume_status = "stopped"
+                self._persist_checkpoint(workflow, checkpoint_index, "stopped")
         # Clear engine state before notifying the GUI. The sidebar and Stop
         # button callbacks must never observe a finished workflow as still live.
         self._running = False

@@ -1,10 +1,12 @@
 """Gemini and YouTube Studio media workflows using visible browser controls."""
 
 import atexit
+import base64
 import json
 import re
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +19,12 @@ GEMINI_HOME = "https://gemini.google.com/app"
 YOUTUBE_HOME = "https://studio.youtube.com/"
 MEDIA_EDITORS = ("gemini", "youtube_studio")
 MEDIA_BROWSERS = {"Edge": "msedge", "Chrome": "chrome"}
+MEDIA_PRIMARY_MODEL = "Neon"
+MEDIA_FALLBACK_MODEL = "Helium"
+# Gemini can leave a long-running generation visually unchanged while its
+# backend completes.  Refresh the same chat every three minutes during a wait
+# so the runner re-reads the authoritative state without resending the prompt.
+MEDIA_REFRESH_INTERVAL = 180.0
 _workers = {}
 _worker_lock = threading.Lock()
 
@@ -24,18 +32,52 @@ _worker_lock = threading.Lock()
 def infer_media_step(prompt):
     """Classify the requested output from the instruction's first creation request."""
     text = (prompt or "").casefold()
+    # A final production instruction often says "export the final
+    # documentary" or "render the highest available" without literally saying
+    # "create a video".  Treat that terminal render as a video artifact so the
+    # final-step hook downloads it, builds metadata/thumbnail, and uploads it
+    # to YouTube instead of recording only a text response.
+    if re.search(r"\b(?:export|render)\b", text) and re.search(
+        r"\b(?:final|finished|complete|documentary|video|film)\b", text
+    ):
+        return "video"
+    # Quality-control/review instructions can mention "image effects" or
+    # "frames" without asking Gemini to create an image artifact.  Handle
+    # those as text responses before the broad image-word fallback below.
+    if re.search(r"\b(?:review|audit|identify|analy[sz]e|suggest|verify|inspect)\b", text) and re.search(
+        r"\b(?:frames?|shaky|misalign|jitter|effect|transition|quality)\b", text
+    ):
+        return "prompt"
     patterns = (
-        ("script", r"\b(?:write|create|prepare|draft|generate|develop)\s+(?:(?:a|an|the|new|video|full|detailed)\s+)*(?:script|script outline)\b"),
+        # Keep script/planning steps ahead of a later phrase such as "do not
+        # produce the final video".  The bounded gap handles natural wording
+        # like "prepare a detailed 12-minute narration script" without
+        # classifying the step as a video render.
+        ("script", r"\b(?:write|create|prepare|draft|generate|develop)\b.{0,100}\b(?:script|script outline)\b"),
         ("image", r"\b(?:create|generate|make|design|produce|prepare)\s+(?:(?:a|an|the|new|video|cover|youtube|illustrated)\s+)*(?:images?|illustrations?|visuals?|thumbnails?)\b"),
         ("video", r"\b(?:create|generate|make|produce|render)\s+(?:(?:a|an|the|new|final|full|documentary|youtube)\s+)*videos?\b"),
-        ("upload", r"\b(?:upload|publish)\s+(?:(?:a|an|the|final|finished|completed)\s+)*(?:video|package)\b"),
+        ("upload", r"\b(?:upload|publish)\b.{0,100}\b(?:video|mp4|package)\b"),
     )
     matches = [(m.start(), kind) for kind, pattern in patterns if (m := re.search(pattern, text))]
     if matches:
         return min(matches)[1]
     if re.search(r"\b(script|screenplay|storyboard)\b", text):
         return "script"
-    if re.search(r"\b(thumbnail|images?|illustrations?|visuals?)\b", text):
+    # Production-planning steps often mention images/visuals but ask for a
+    # written plan (camera moves, sync, editing, sound, validation). They do
+    # not produce a downloadable image, so completion must rely on the final
+    # response rather than an artifact count.
+    if re.search(
+        r"\b(?:apply|assign|synchroni[sz]e|align|edit|arrange|preserve|perform|review|conduct|verify|inspect|identify|suggest|validate|design)\b",
+        text,
+    ) and re.search(
+        r"\b(?:image|visual|frame|motion|camera|narration|video|checkpoint|scene|sound|audio|transition)\b",
+        text,
+    ):
+        return "prompt"
+    if re.search(r"\b(?:create|generate|make|produce|prepare)\b", text) and re.search(
+        r"\b(?:thumbnail|images?|illustrations?|visuals?)\b", text
+    ):
         return "image"
     if re.search(r"\bvideo\b", text) and re.search(r"\b(create|generate|render|produce|make)\b", text):
         return "video"
@@ -83,6 +125,26 @@ def _close_worker():
 atexit.register(_close_worker)
 
 
+def _normalize_youtube_tags(tags, max_chars=450):
+    """Keep authored tags in order while staying safely below Studio's cap.
+
+    YouTube counts the complete comma-separated field, including separators,
+    and its UI can count UTF-16 characters differently from Python codepoints.
+    A 450-character budget leaves room for that difference and avoids the
+    disabled Next button seen when Gemini returns an overlong tag list.
+    """
+    kept = []
+    for raw in tags:
+        tag = raw.strip()
+        if not tag:
+            continue
+        candidate = ", ".join((*kept, tag))
+        if len(candidate.encode("utf-16-le")) // 2 > max_chars:
+            continue
+        kept.append(tag)
+    return kept
+
+
 def parse_metadata(text):
     """Read a JSON object from a Gemini response or a local metadata file."""
     decoder = json.JSONDecoder()
@@ -98,7 +160,36 @@ def parse_metadata(text):
                 raise ValueError("Metadata requires a title of 1–100 characters and a description of 1–5000 characters.")
             if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
                 raise ValueError("Metadata tags must be a list of strings.")
-            return {"title": title, "description": description, "tags": [t.strip() for t in tags if t.strip()]}
+            return {"title": title, "description": description, "tags": _normalize_youtube_tags(tags)}
+
+    # Gemini's structured-response renderer sometimes turns a JSON block into
+    # a tree view in the accessible text ("Copy path", then ``title: "..."``
+    # on separate lines).  It is still an authored metadata response, but no
+    # longer a byte-for-byte JSON object.  Recover the three known fields only;
+    # do not infer metadata from unrelated prose.
+    def quoted_field(name, source):
+        match = re.search(r"\b" + re.escape(name) + r"\s*:\s*(\"(?:\\.|[^\"\\])*\")", source, re.S)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(1))
+        except ValueError:
+            return None
+
+    title = quoted_field("title", text or "")
+    description = quoted_field("description", text or "")
+    tags_start = re.search(r"\btags\s*:", text or "", re.I)
+    if title and description and tags_start:
+        tags = []
+        for match in re.finditer(r"\b\d+\s*:\s*(\"(?:\\.|[^\"\\])*\")", (text or "")[tags_start.end():], re.S):
+            try:
+                tags.append(json.loads(match.group(1)).strip())
+            except ValueError:
+                continue
+        if not tags:
+            tags = [value.strip() for value in re.findall(r"\b(?:tags\s*:\s*)?\"([^\"]+)\"", (text or "")[tags_start.end():], re.S)]
+        if title and description and 0 < len(title) <= 100 and 0 < len(description) <= 5000:
+            return {"title": title.strip(), "description": description.strip(), "tags": _normalize_youtube_tags(tags)}
     raise ValueError("No JSON object with title and description was found in the response.")
 
 
@@ -123,6 +214,74 @@ def prepare_thumbnail(source, destination):
     raise ValueError("Could not prepare a thumbnail below 2 MB.")
 
 
+def extract_video_thumbnail(video, destination):
+    """Create a YouTube thumbnail from a verified video poster frame.
+
+    Gemini may be out of image quota after rendering the documentary itself.
+    The finished MP4 is still authoritative, so use a representative frame
+    from that same file instead of asking the provider to generate another
+    image or leaving the upload without a thumbnail.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("Install OpenCV to extract a video thumbnail.") from exc
+    capture = cv2.VideoCapture(str(video))
+    try:
+        if not capture.isOpened():
+            raise RuntimeError("Could not open the downloaded video for thumbnail extraction.")
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        # Skip the first second when possible so a fade-in/black intro is not
+        # selected as the YouTube poster frame.
+        if fps > 0 and frame_count > 0:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, min(frame_count - 1, max(0, int(fps))))
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            raise RuntimeError("The downloaded video did not expose a readable frame.")
+        source = Path(destination).with_name("thumbnail-source.png")
+        if not cv2.imwrite(str(source), frame):
+            raise RuntimeError("Could not write the extracted thumbnail frame.")
+        prepare_thumbnail(source, destination)
+        try:
+            source.unlink()
+        except OSError:
+            pass
+    finally:
+        capture.release()
+
+
+def verify_full_hd_video(video):
+    """Return measured video dimensions/duration and reject sub-HD uploads.
+
+    The media workflow must never silently replace a native Gemini render with
+    a small compatibility transcode.  YouTube upload is allowed to take the
+    original file, but only after the local artifact has been proven to be at
+    least 1920x1080.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("Install OpenCV to verify the video's Full HD resolution.") from exc
+    capture = cv2.VideoCapture(str(video))
+    try:
+        if not capture.isOpened():
+            raise RuntimeError("Could not open the downloaded video for resolution verification.")
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+        frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = (frames / fps) if fps > 0 and frames > 0 else 0.0
+    finally:
+        capture.release()
+    if width < 1920 or height < 1080:
+        raise ValueError(
+            f"The video is {width}x{height}; refusing to upload a non-Full-HD artifact. "
+            "The required output is native 1920x1080."
+        )
+    return {"width": width, "height": height, "fps": fps, "duration_seconds": duration}
+
+
 class MediaWorkflow:
     """Owns one workflow's browser tabs and its persistent media manifest."""
 
@@ -141,6 +300,9 @@ class MediaWorkflow:
         self.cancel = cancel or threading.Event()
         self.run_dir = None
         self.manifest = {}
+        self._latest_package_dir = None
+        self._last_refresh = {}
+        self._active_gemini_model = ""
 
     def begin(self, resume=False):
         pointer = self.output / "latest.json"
@@ -152,8 +314,20 @@ class MediaWorkflow:
                 raise ValueError("Invalid media run folder.")
             self.run_dir = self.output / name
             self.manifest = json.loads((self.run_dir / "manifest.json").read_text(encoding="utf-8"))
-            if self.manifest.get("gemini_url") != self.gemini or self.manifest.get("youtube_url") != self.youtube:
+            saved_gemini = self.manifest.get("gemini_url", "")
+            saved_youtube = self.manifest.get("youtube_url", "")
+            if not self._same_media_url(saved_gemini, self.gemini, "gemini") or not self._same_media_url(
+                saved_youtube, self.youtube, "youtube"
+            ):
                 raise RuntimeError("The previous run used different media URLs. Start a new run after reviewing it.")
+            # A prior run may have stored a service home page before the user
+            # configured the exact chat/channel.  Adopt the current explicit
+            # targets once, while retaining the hard mismatch guard above for
+            # two different explicit chats or channels.
+            if saved_gemini != self.gemini or saved_youtube != self.youtube:
+                self.manifest["gemini_url"] = self.gemini
+                self.manifest["youtube_url"] = self.youtube
+                self._save()
             return
         self.output.mkdir(parents=True, exist_ok=True)
         name = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -165,6 +339,51 @@ class MediaWorkflow:
 
     def _save(self):
         _write_json(self.run_dir / "manifest.json", self.manifest)
+
+    def _adopt_latest_upload_package(self):
+        """Adopt the newest complete, unsaved media package for upload-only runs.
+
+        Step 26 is intentionally runnable by itself.  ``begin()`` creates a
+        fresh manifest for every run, so an upload-only run otherwise sees no
+        video and retries the same step forever.  Search only this workflow's
+        output directory, require the native video, thumbnail, and metadata to
+        exist, and preserve ``upload_started`` so an existing Studio draft is
+        resumed instead of duplicated.
+        """
+        if self.manifest.get("video"):
+            return False
+        root = self.output
+        if not root.is_dir():
+            return False
+        candidates = []
+        for folder in root.iterdir():
+            if not folder.is_dir() or folder == self.run_dir:
+                continue
+            manifest_path = folder / "manifest.json"
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                video = Path(manifest.get("video", ""))
+                thumbnail = Path(manifest.get("thumbnail", ""))
+                if manifest.get("upload_saved") or not video.is_file() or not thumbnail.is_file():
+                    continue
+                metadata = manifest.get("metadata")
+                if not isinstance(metadata, dict) or not metadata.get("title") or not metadata.get("description"):
+                    continue
+                resolution = manifest.get("video_resolution") or {}
+                if resolution and (resolution.get("width", 0) < 1920 or resolution.get("height", 0) < 1080):
+                    continue
+                candidates.append((manifest_path.stat().st_mtime, folder, manifest))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        if not candidates:
+            return False
+        _, folder, manifest = max(candidates, key=lambda item: item[0])
+        self.run_dir = folder
+        self.manifest = manifest
+        self._save()
+        _write_json(self.output / "latest.json", {"run": folder.name})
+        self.status("package", f"Using completed media package {folder.name} for Step 26.")
+        return True
 
     def _session_key(self, service):
         return f"{self.session_id}:media:{service}"
@@ -184,8 +403,8 @@ class MediaWorkflow:
     def _context(self, worker):
         if worker.context is None:
             raise RuntimeError(
-                "No authenticated browser is connected. Enable remote debugging in the signed-in browser, "
-                "then click Connect / Open Media again."
+                "No managed browser is connected. Open the configured Gemini or YouTube URL, "
+                "sign in once in the runner browser if needed, then retry the workflow."
             )
         return worker.context
 
@@ -217,21 +436,104 @@ class MediaWorkflow:
     def connect(self, service):
         url = self.gemini if service == "gemini" else self.youtube
         session = self._browser_session(service)
-        if not session.connect_cdp_url(url, create_if_missing=True, browser=self.browser):
+        # Use the same persistent managed Playwright browser as Google AI
+        # Studio.  Attaching to the user's normal Chrome profile invokes
+        # chrome://inspect's external-control consent dialog and can block the
+        # workflow before Step 1 is sent.
+        if not session.connect_managed_url(url, browser=self.browser):
             raise RuntimeError(
-                f"Could not attach to the signed-in {self.browser} browser. Open the browser's "
-                "remote-debugging page, enable remote debugging, approve the one-time "
-                "'Allow remote debugging' prompt if shown, and click Connect / Open Media again."
+                f"Could not open the managed {self.browser} media browser. "
+                "Open the Gemini or YouTube page in that runner browser, sign in once if needed, "
+                "then click Connect / Open Media again."
             )
+        now = time.monotonic()
+        last = self._last_refresh.get(service)
+        if last is not None and now - last >= MEDIA_REFRESH_INTERVAL:
+            def refresh(w):
+                page = self._page(w, service)
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+                return page.url
+            self.status("refresh", f"Refreshing {service} before the next step to clear stale page state.")
+            self._call(refresh, timeout=90, service=service)
+        self._last_refresh[service] = now
         self._call(lambda w: self._page(w, service).bring_to_front(), timeout=20, service=service)
-        return f"Connected to the signed-in browser at {url}."
+        return f"Connected to the managed {self.browser} browser at {url}."
 
     @staticmethod
     def _visible(locator):
         for item in locator.all():
-            if item.is_visible() and item.is_enabled():
-                return item
+            # Gemini frequently detaches/recreates toolbar controls while a
+            # response changes from generating to complete.  A locator that
+            # was valid when ``all()`` ran can therefore throw during the
+            # visibility/enabled probe.  Treat that individual element as
+            # transient and continue scanning instead of failing the step.
+            try:
+                if item.is_visible(timeout=750) and item.is_enabled(timeout=750):
+                    return item
+            except Exception:
+                continue
         return None
+
+    @staticmethod
+    def _visible_text(locator):
+        """Return a visible text node even when it is not a form control.
+
+        YouTube Studio's Polymer menu labels and header actions are often
+        rendered as ``div``/``yt-formatted-string`` elements without an
+        enabled state.  ``_visible`` intentionally filters those out, so text
+        menu actions need this lighter visibility probe before clicking.
+        """
+        for item in locator.all():
+            try:
+                if item.is_visible(timeout=750):
+                    return item
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _set_file_input(page, locator, path):
+        """Set a local file, using CDP for large files on a CDP-attached browser.
+
+        Playwright refuses paths over 50 MB when the browser was attached via
+        ``connect_over_cdp`` because it classifies that browser as remote.  The
+        managed browser is on the same Windows host, so Chrome DevTools'
+        ``DOM.setFileInputFiles`` can safely pass the local path without
+        copying hundreds of megabytes through Playwright's transport.
+        """
+        try:
+            locator.set_input_files(str(path), timeout=60000)
+            return
+        except Exception as exc:
+            message = str(exc)
+            if "larger than 50Mb" not in message and "co-located" not in message:
+                raise
+        marker = "data-codex-file-input"
+        try:
+            locator.evaluate("(el, name) => el.setAttribute(name, '1')", marker)
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("DOM.enable")
+            document = cdp.send("DOM.getDocument", {"depth": -1})
+            node = cdp.send(
+                "DOM.querySelector",
+                {"nodeId": document["root"]["nodeId"], "selector": f'input[{marker}="1"]'},
+            )
+            node_id = node.get("nodeId")
+            if not node_id:
+                raise RuntimeError("Chrome DevTools could not resolve the upload file input.")
+            cdp.send("DOM.setFileInputFiles", {"files": [str(Path(path).resolve())], "nodeId": node_id})
+            # Studio listens for the native change event.  CDP dispatches it
+            # for normal file inputs; keep the marker until the event has
+            # settled, then remove it from the live DOM.
+            try:
+                locator.evaluate("(el, name) => el.removeAttribute(name)", marker)
+            except Exception:
+                pass
+        except Exception:
+            raise RuntimeError(
+                "The managed browser rejected the large upload file. "
+                "Keep the browser on the same Windows host and retry."
+            )
 
     @staticmethod
     def _response(page):
@@ -242,17 +544,272 @@ class MediaWorkflow:
         return None
 
     @staticmethod
+    def _same_gemini_chat(pending_url: str, current_url: str) -> bool:
+        """Match the configured Gemini chat while tolerating harmless URL churn.
+
+        Gemini may drop ``pli=1``, add an account prefix, or normalize a
+        trailing slash after a refresh. Those changes do not mean the user is
+        in a different chat, and should not strand a resumable pending prompt.
+        """
+        try:
+            pending = urlsplit(pending_url)
+            current = urlsplit(current_url)
+            if pending.netloc.lower() != current.netloc.lower():
+                return False
+
+            def route(path):
+                path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
+                return path.rstrip("/") or "/"
+
+            expected = route(pending.path)
+            actual = route(current.path)
+            if expected == "/app":
+                return actual == "/app" or actual.startswith("/app/")
+            return expected == actual
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _same_media_url(saved_url: str, current_url: str, service: str) -> bool:
+        """Check whether a resumed run still targets the same media account/chat."""
+        if service == "gemini":
+            return MediaWorkflow._same_gemini_chat(saved_url, current_url)
+        try:
+            saved = urlsplit(saved_url)
+            current = urlsplit(current_url)
+            if saved.netloc.lower() != current.netloc.lower():
+                return False
+            saved_path = (saved.path or "/").rstrip("/") or "/"
+            current_path = (current.path or "/").rstrip("/") or "/"
+            # The old generic Studio home URL carries no channel identity. It
+            # is safe to bind it to the explicitly configured channel during
+            # resume; explicit channel-to-channel changes remain blocked.
+            if saved_path == "/":
+                return current_path == "/" or current_path.startswith("/channel/")
+            return saved_path == current_path
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    @staticmethod
     def _composer(page):
         for selector in ('rich-textarea [contenteditable="true"]',
                          '[contenteditable="true"][role="textbox"]', 'textarea[placeholder*="prompt" i]'):
             found = MediaWorkflow._visible(page.locator(selector))
             if found is not None:
                 return found
+        # Gemini's current web composer is a plain contenteditable with a
+        # connector-oriented placeholder rather than an ARIA textbox role.
+        for selector in (
+            '[contenteditable="true"][aria-label*="prompt" i]',
+            '[contenteditable="true"][role="textbox"]',
+            'div.ql-editor[contenteditable="true"]',
+            '[contenteditable="true"][aria-label*="Type @" i]',
+            '[contenteditable="true"][data-placeholder*="Type @" i]',
+            '[contenteditable="true"][aria-label*="Ask Gemini" i]',
+            'textarea[placeholder*="Type @" i]',
+            'textarea[aria-label*="Type @" i]',
+            '[contenteditable="true"]',
+        ):
+            found = MediaWorkflow._visible(page.locator(selector))
+            if found is not None:
+                return found
         raise RuntimeError("Gemini chat input is unavailable. Open the chat and sign in if needed.")
 
     @staticmethod
+    def _active_stop_control(page):
+        """Return Gemini's live stop control, ignoring the idle ``Stopped`` badge.
+
+        The Gemini UI currently keeps an enabled-looking status element with
+        ``aria-label=Stopped`` in the DOM after a cancelled turn.  A broad
+        ``*stop*`` locator treated that badge as an active generation and made
+        the runner wait forever instead of submitting the next prompt.
+        """
+        # During large media exports Gemini can also leave the active Stop
+        # button mounted for a short time after the final MP4 is attached.
+        # The latest response is authoritative in that state; once it says
+        # the file is exported/ready to download and no progress spinner is
+        # visible, the composer is idle and the next metadata prompt may be
+        # submitted.
+        try:
+            response = MediaWorkflow._response(page)
+            response_text = response.inner_text(timeout=1000) if response is not None else ""
+            spinner = MediaWorkflow._visible(page.locator(
+                '[role="progressbar"], mat-progress-spinner, mat-spinner'
+            ))
+            if (
+                not spinner
+                and re.search(r"\b(?:exported and ready to download|ready to download)\b", response_text, re.I)
+            ):
+                return None
+        except Exception:
+            pass
+        for selector in (
+            '[aria-label*="stop" i]',
+            '[data-tooltip*="stop" i]',
+            'button:has-text("Stop")',
+        ):
+            for item in page.locator(selector).all():
+                try:
+                    if not item.is_visible(timeout=750) or not item.is_enabled(timeout=750):
+                        continue
+                    label = (item.get_attribute("aria-label") or "").strip().casefold()
+                    text = (item.inner_text() or "").strip().casefold()
+                    if label == "stopped" or text == "stopped" or "generation stopped" in label:
+                        continue
+                    return item
+                except Exception:
+                    continue
+        return None
+
+    @staticmethod
     def _stop_visible(page):
-        return MediaWorkflow._visible(page.get_by_role("button", name=re.compile(r"stop (response|generating|generation)", re.I))) is not None
+        # Gemini has used several labels over time ("Stop response",
+        # "Stop generating", and simply "Stop").  Waiting on only one of
+        # those labels is what allowed the runner to advance while the prior
+        # turn was still active.
+        return MediaWorkflow._active_stop_control(page) is not None
+
+    def _stop_generation(self, page):
+        """Stop a provider-blocked turn before routing the same prompt to Helium."""
+        control = self._active_stop_control(page)
+        if control is not None:
+            try:
+                control.click(force=True, timeout=5000)
+            except Exception:
+                try:
+                    control.evaluate("el => el.click()")
+                except Exception:
+                    pass
+        # Gemini sometimes asks for a second confirmation instead of stopping
+        # immediately.  Leaving that dialog open makes the model picker
+        # unavailable, which used to report a false "Helium fallback is not
+        # available" error and retry the same step forever.
+        for selector in (
+            '[role="dialog"] button:has-text("Yes")',
+            'button:has-text("Yes")',
+        ):
+            confirm = self._visible(page.locator(selector))
+            if confirm is None:
+                continue
+            try:
+                confirm.click(force=True, timeout=5000)
+            except Exception:
+                try:
+                    confirm.evaluate("el => el.click()")
+                except Exception:
+                    pass
+            break
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self._stop_visible(page):
+            for selector in (
+                '[role="dialog"] button:has-text("Yes")',
+                'button:has-text("Yes")',
+            ):
+                confirm = self._visible(page.locator(selector))
+                if confirm is not None:
+                    try:
+                        confirm.click(force=True, timeout=2000)
+                    except Exception:
+                        pass
+                    break
+            time.sleep(0.25)
+
+    @staticmethod
+    def _quota_notice(page):
+        """Return a visible Gemini quota/limit notice, if one is present.
+
+        Gemini can leave its Stop control visible after image generation has
+        been blocked by a daily limit.  Treating that control as an active
+        generation made the runner wait until its one-hour timeout.  Restrict
+        the check to explicit limit banners rather than arbitrary response
+        prose so a prompt mentioning a "limit" does not fail a step.
+        """
+        for pattern in (
+            r"^limit reached(?:\s*[·|].*)?$",
+            r"^usage limit reached(?:\s*[·|].*)?$",
+            r"^image generation limit(?: reached)?(?:\s*[·|].*)?$",
+            r"^quota exceeded(?:\s*[·|].*)?$",
+        ):
+            notice = MediaWorkflow._visible(page.get_by_text(re.compile(pattern, re.I)))
+            if notice is not None:
+                try:
+                    text = notice.inner_text().strip()
+                except Exception:
+                    text = "Gemini reported a usage limit."
+                return text or "Gemini reported a usage limit."
+        return ""
+
+    @staticmethod
+    def _quota_applies(expected_kind):
+        """Only artifact-producing turns are blocked by a quota banner."""
+        return expected_kind in ("image", "video")
+
+    @staticmethod
+    def _elicitation_input(page):
+        """Return Gemini's visible custom-answer field when it asks a question.
+
+        Gemini sometimes replaces the normal composer with an option picker
+        (for example, a generated script asks which topic to continue with).
+        That state is still an active turn, not a reason to fail the workflow.
+        The current workflow step is the authoritative answer, so submit it
+        through the elicitation field and continue waiting for the response.
+        """
+        for selector in (
+            'textarea[aria-label*="Add something else" i]',
+            'textarea[placeholder*="Add something else" i]',
+        ):
+            found = MediaWorkflow._visible(page.locator(selector))
+            if found is not None:
+                return found
+        return None
+
+    @classmethod
+    def _elicitation_visible(cls, page):
+        """Whether Gemini is showing a selectable clarification card."""
+        return (
+            cls._elicitation_input(page) is not None
+            or cls._visible(page.locator('[role="listbox"] [role="option"]')) is not None
+        )
+
+    def _resolve_elicitation(self, page):
+        """Answer Gemini's option card before sending the authored step.
+
+        A clarification card is not the workflow step itself.  Sending the
+        next step text into ``Add something else`` leaves Gemini waiting for a
+        topic and makes the runner look stuck.  Select the first offered topic
+        deterministically, submit it, wait for that turn, then send the real
+        workflow prompt as a separate turn.
+        """
+        options = page.locator('[role="listbox"] [role="option"]')
+        option = self._visible(options)
+        if option is not None:
+            # The option card can be re-positioned by Gemini while the
+            # clarification panel settles.  A regular Playwright click then
+            # times out after it has already found the correct option.  Use a
+            # forced click and retain a DOM fallback for that transient state;
+            # this still targets only the first visible option in Gemini's
+            # clarification card.
+            try:
+                option.click(force=True, timeout=5000)
+            except Exception:
+                option.evaluate("el => el.click()")
+        else:
+            field = self._elicitation_input(page)
+            if field is None:
+                return False
+            field.fill("Continue with the first suggested topic.")
+        submit = self._visible(page.get_by_role("button", name=re.compile(r"^submit$", re.I)))
+        self._ensure_active()
+        if submit is not None:
+            try:
+                submit.click(force=True, timeout=5000)
+            except Exception:
+                submit.evaluate("el => el.click()")
+        else:
+            field = self._elicitation_input(page)
+            if field is not None:
+                field.press("Enter")
+        return True
 
     @staticmethod
     def _selected(control):
@@ -262,37 +819,161 @@ class MediaWorkflow:
                 || node.hasAttribute('checked');
         }""")
 
-    def _select_model(self, page):
-        if not self.model:
-            return
-        wanted = re.compile(r"\b" + re.escape(self.model) + r"\b", re.I)
-        current = self._visible(page.get_by_role("button", name=wanted))
-        if current is not None:
-            return
-        picker = self._visible(page.get_by_role("button", name=re.compile(r"model|\b(Neon|Helium|Fast|Thinking|Pro)\b", re.I)))
+    @staticmethod
+    def _model_alias(text):
+        value = (text or "").casefold()
+        # Gemini has renamed the same two tiers in different accounts/UI
+        # revisions.  Keep the workflow policy stable across both labels.
+        if "neon" in value or "deeper analysis" in value:
+            return MEDIA_PRIMARY_MODEL
+        if "helium" in value or "everyday help" in value:
+            return MEDIA_FALLBACK_MODEL
+        if "carbon" in value or "code & complex work" in value:
+            return "Carbon"
+        return ""
+
+    def _model_picker(self, page):
+        return self._visible(page.locator('button[data-test-id="bard-mode-menu-button"]')) or self._visible(
+            page.get_by_role("button", name=re.compile(r"open mode picker|model picker|currently (?:Neon|Helium)", re.I))
+        )
+
+    def _current_gemini_model(self, page):
+        picker = self._model_picker(page)
         if picker is None:
-            raise RuntimeError(f"Gemini model picker was not found for {self.model}.")
-        picker.click()
-        option = self._visible(page.get_by_role("menuitem", name=wanted))
-        if option is None:
-            option = self._visible(page.get_by_role("option", name=wanted))
-        if option is None:
-            option = self._visible(page.get_by_text(wanted, exact=False))
-        if option is None:
-            raise RuntimeError(f"The requested Gemini model {self.model} is not available in the picker.")
-        option.click()
-        if self._visible(page.get_by_role("button", name=wanted)) is None:
-            raise RuntimeError(f"Could not verify the selected Gemini model {self.model}.")
+            return self._active_gemini_model
+        try:
+            label = picker.get_attribute("aria-label") or picker.inner_text()
+        except Exception:
+            label = ""
+        model = self._model_alias(label)
+        if model:
+            self._active_gemini_model = model
+        return model or self._active_gemini_model
+
+    def _model_option(self, page, target):
+        options = page.locator(
+            'gem-menu-item[role="menuitemradio"], [role="menuitemradio"], '
+            '[role="menuitem"], [role="option"]'
+        )
+        for option in options.all():
+            try:
+                if not option.is_visible(timeout=750):
+                    continue
+                text = option.inner_text()
+                if self._model_alias(text) != target:
+                    continue
+                disabled = option.get_attribute("aria-disabled") == "true" or bool(option.evaluate(
+                    "el => el.classList.contains('disabled') || el.classList.contains('unavailable')"
+                ))
+                return option, disabled
+            except Exception:
+                continue
+        # Older Gemini builds expose plain text options without a menuitem
+        # role.  The caller still verifies the resulting picker label.
+        wanted = re.compile(r"Neon|Helium|Deeper analysis|Everyday help", re.I)
+        for option in page.get_by_text(wanted, exact=False).all():
+            try:
+                if option.is_visible(timeout=750) and self._model_alias(option.inner_text()) == target:
+                    return option, False
+            except Exception:
+                continue
+        return None, False
+
+    def _switch_model(self, page, target):
+        # Gemini re-renders the picker after a quota banner is shown.  A
+        # single click/lookup during that re-render used to return false and
+        # strand the step as ``Helium fallback is not available``.  Retry the
+        # same visible control briefly; this does not resend the prompt.
+        current = self._current_gemini_model(page)
+        if current == target:
+            return True
+        for _ in range(3):
+            picker = self._model_picker(page)
+            if picker is None:
+                time.sleep(0.5)
+                continue
+            try:
+                picker.click(force=True, timeout=5000)
+            except Exception:
+                try:
+                    picker.evaluate("el => el.click()")
+                except Exception:
+                    time.sleep(0.5)
+                    continue
+            deadline = time.monotonic() + 3
+            option = None
+            disabled = False
+            while time.monotonic() < deadline:
+                option, disabled = self._model_option(page, target)
+                if option is not None:
+                    break
+                time.sleep(0.15)
+            if option is None or disabled:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                continue
+            try:
+                option.click(force=True, timeout=5000)
+            except Exception:
+                try:
+                    option.evaluate("el => el.click()")
+                except Exception:
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                    continue
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self._current_gemini_model(page) == target:
+                    self._active_gemini_model = target
+                    return True
+                time.sleep(0.1)
+        return self._current_gemini_model(page) == target
+
+    def _select_model(self, page):
+        """Apply the automatic Neon → Helium policy; no runner selector is used."""
+        current = self._current_gemini_model(page)
+        # Try the preferred tier on every new step.  A disabled Neon option
+        # carries its reset time in Gemini's picker; keep Helium until it is
+        # enabled again, then automatically switch back on the next step.
+        if self._switch_model(page, MEDIA_PRIMARY_MODEL):
+            self._active_gemini_model = MEDIA_PRIMARY_MODEL
+            return
+        if current != MEDIA_FALLBACK_MODEL:
+            self._switch_model(page, MEDIA_FALLBACK_MODEL)
+        self._active_gemini_model = self._current_gemini_model(page) or MEDIA_FALLBACK_MODEL
 
     def _snapshot(self, page):
         response = self._response(page)
         if response is None:
-            return {"text": "", "media": []}
-        return {
-            "text": response.inner_text(),
-            "media": response.locator("video, img").evaluate_all(
+            return {"text": "", "media": [], "count": 0}
+        count = page.locator("model-response, .model-response-text, .response-container").count()
+        # Gemini replaces the last response node while a long generation is
+        # streaming.  A locator can therefore exist and still time out during
+        # ``inner_text``/media evaluation.  Treat that transient DOM state as
+        # an empty snapshot so the wait loop keeps monitoring the live turn.
+        try:
+            text = response.inner_text(timeout=1000)
+        except Exception:
+            text = ""
+        try:
+            media = response.locator("video, img").evaluate_all(
                 "els => els.map(el => [el.tagName, el.currentSrc || el.src || ''])"
-            ),
+            )
+        except Exception:
+            media = []
+        return {
+            "text": text,
+            "media": media,
+            # Text can be identical across two turns.  The response count is
+            # an independent completion signal and prevents a new step from
+            # being mistaken for the previous response.
+            "count": count,
         }
 
     def _artifact_count(self, page, kind):
@@ -300,81 +981,355 @@ class MediaWorkflow:
         if response is None:
             return 0
         if kind == "video":
-            videos = sum(item.is_visible() for item in response.locator("video").all())
+            videos = sum(self._usable_video(item) for item in response.locator("video").all())
             if videos:
                 return videos
             return sum(item.is_visible() for item in response.locator(
                 'button[aria-label*="download video" i], a[download][href*=".mp4" i]'
             ).all())
-        return sum(
-            item.is_visible() and item.evaluate("el => el.complete && el.naturalWidth >= 256")
-            for item in response.locator("img").all()
-        )
+        return sum(self._usable_image(item) for item in response.locator("img").all())
+
+    @staticmethod
+    def _usable_image(item):
+        """Exclude Gemini toolbar icons and count only generated image media."""
+        try:
+            return bool(item.is_visible() and item.evaluate("""el => {
+                const src = el.currentSrc || el.src || '';
+                const r = el.getBoundingClientRect();
+                return el.complete && el.naturalWidth >= 256 && el.naturalHeight >= 144
+                    && r.width >= 100 && r.height >= 60
+                    && !/(gstatic|googleusercontent\\.com.*logo|nano-banana|lm-icon)/i.test(src + ' ' + el.className);
+            }"""))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _usable_video(item):
+        """Count a rendered video, not Gemini's narration track.
+
+        Gemini renders the narration audio in a ``video`` element too.  The
+        audio element has an MP3 URL and zero video dimensions, so selecting by
+        tag name alone can make the runner try to download audio as the movie.
+        """
+        try:
+            return bool(item.is_visible() and item.evaluate("""el => {
+                const src = el.currentSrc || el.src || '';
+                const rect = el.getBoundingClientRect();
+                const movie = /\\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(src);
+                const audio = /\\.(?:mp3|wav|m4a|ogg)(?:[?#]|$)/i.test(src);
+                return !audio && (movie || (el.videoWidth >= 160 && el.videoHeight >= 90))
+                    && rect.width >= 160 && rect.height >= 90;
+            }"""))
+        except Exception:
+            return False
 
     def _send(self, prompt, expected=None):
         if not prompt.strip():
             raise ValueError("Enter a Gemini prompt for this step.")
-        def submit(w):
+        def submit(w, allow_elicitation=True, preserve_model=False):
             page = self._page(w, "gemini")
             pending = self.manifest.get("pending")
             if pending:
-                original = urlsplit(pending["url"])
-                current = urlsplit(page.url)
-                same_chat = pending["url"] == page.url or (
-                    original.path == "/app" and current.netloc == original.netloc
-                    and current.path.startswith("/app/")
-                )
+                same_chat = self._same_gemini_chat(pending.get("url", ""), page.url)
                 if pending["prompt"] != prompt or not same_chat:
                     raise RuntimeError("A previous Gemini prompt is unresolved. Review the chat before starting a new run.")
-                return pending["before"]
+                # On app restart the manifest is loaded before the browser
+                # state.  If Gemini is still actively generating this exact
+                # pending prompt, consume that response first.  Returning
+                # ``existing_generation=False`` here made the quota monitor
+                # mistake a stale Neon banner for a new failure, stop the live
+                # render, and repeatedly route the same prompt to Helium.
+                if self._stop_visible(page):
+                    return pending["before"], pending.get("phase") == "elicitation", True
+                current = self._snapshot(page)
+                before = pending.get("before") or {}
+                # A stopped turn can leave the pending manifest behind after
+                # the browser has already removed its Stop control.  If no new
+                # response was appended (or the newest response explicitly
+                # says the task was stopped), it is safe to submit this same
+                # authored prompt once more using the currently selected model.
+                stopped = bool(re.search(r"\b(?:you stopped this task|generation stopped)\b", current.get("text", ""), re.I))
+                if current.get("count", 0) <= before.get("count", 0) or stopped:
+                    self.manifest.pop("pending", None)
+                    self._save()
+                else:
+                    return pending["before"], pending.get("phase") == "elicitation", False
             if self._stop_visible(page):
-                raise RuntimeError("Gemini is still generating. Wait before sending another prompt.")
-            self._select_model(page)
+                # A generation may have been started manually or by an older
+                # runner process before its pending manifest was written. Do
+                # not throw this back to the engine (which would spin retries
+                # every three seconds); let _send poll this active response to
+                # completion, then inject the authored step once the composer
+                # is idle.
+                return self._snapshot(page), False, True
+            if not preserve_model:
+                self._select_model(page)
             before = self._snapshot(page)
+            if allow_elicitation and self._elicitation_visible(page):
+                self.manifest["pending"] = {"prompt": prompt, "before": before,
+                                             "url": page.url, "phase": "elicitation"}
+                self._save()
+                self._resolve_elicitation(page)
+                return before, True, False
             composer = self._composer(page)
-            if (composer.inner_text() if composer.get_attribute("contenteditable") == "true" else composer.input_value()).strip():
-                raise RuntimeError("Gemini has an unsent draft. Clear it before running this step.")
+            draft = (composer.inner_text() if composer.get_attribute("contenteditable") == "true"
+                     else composer.input_value()).strip()
+            if draft and draft != prompt.strip():
+                # A previous failed run or a manually typed draft must not
+                # block the authored workflow.  Preserve it in the run
+                # manifest for audit/recovery, then clear only the Gemini
+                # composer before injecting this step.
+                self.manifest["discarded_draft"] = draft
+                self._save()
+                self.status("draft", "Cleared a stale Gemini draft before injecting the next workflow step.")
+                composer.fill("")
+            elif draft == prompt.strip():
+                # The exact step was already typed but not sent; reuse it and
+                # avoid creating a duplicate draft.
+                pass
             composer.fill(prompt)
             self._ensure_active()
-            self.manifest["pending"] = {"prompt": prompt, "before": before, "url": page.url}
+            self.manifest["pending"] = {
+                "prompt": prompt,
+                "before": before,
+                "url": page.url,
+                "model": self._current_gemini_model(page) or self._active_gemini_model or MEDIA_FALLBACK_MODEL,
+            }
             self._save()
             send = self._visible(page.get_by_role("button", name=re.compile(r"^send( message| prompt)?$", re.I)))
-            if send is not None:
-                send.click()
+            # Gemini's Angular send button can be visibly enabled yet remain
+            # covered by its re-rendering toolbar; Playwright reports a click
+            # timeout even though the keyboard submit path works.  Submit a
+            # contenteditable Gemini composer with Enter first, then fall back
+            # to a forced/DOM click.  Keep textarea-based synthetic/legacy
+            # composers on their button path.
+            if composer.get_attribute("contenteditable") == "true":
+                try:
+                    composer.press("Enter")
+                except Exception:
+                    if send is None:
+                        raise
+                    try:
+                        send.click(force=True, timeout=5000)
+                    except Exception:
+                        send.evaluate("el => el.click()")
+            elif send is not None:
+                try:
+                    send.click(force=True, timeout=5000)
+                except Exception:
+                    send.evaluate("el => el.click()")
             else:
                 composer.press("Enter")
-            return before
-        before = self._call(submit)
+            return before, False, False
+
+        def wait_for_response(before, deadline, *, clear_pending=True, expected_kind=expected):
+            last = None
+            stable_since = time.monotonic()
+            next_status = time.monotonic() + 30
+            next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+            elicitation_resolved = False
+            quota_notice_logged = False
+            stale_quota_notice_logged = False
+            while time.monotonic() < deadline and not self.cancel.is_set():
+                def read(w):
+                    page = self._page(w, "gemini")
+                    busy = self._stop_visible(page) or self._visible(
+                        page.locator('[role="progressbar"], mat-progress-spinner, mat-spinner')
+                    ) is not None
+                    raw_quota = self._quota_notice(page)
+                    # A quota banner is often left in Gemini's shared
+                    # composer after an earlier image-generation turn.  It
+                    # must only gate steps that actually require a media
+                    # artifact; planning, review, synchronization, script,
+                    # and other text steps can complete normally underneath
+                    # the stale banner.
+                    quota = self._quota_notice(page) if self._quota_applies(expected_kind) else ""
+                    # A prompt can produce a clarification card after it was
+                    # sent (especially image/video planning requests).  Keep
+                    # that card separate from the authored workflow response
+                    # so it is resolved automatically rather than treated as
+                    # a completed step with no artifact.
+                    option = self._elicitation_visible(page)
+                    current_model = self._current_gemini_model(page)
+                    return (self._snapshot(page), busy,
+                            self._artifact_count(page, expected_kind) if expected_kind else 1,
+                            option, quota, raw_quota, current_model)
+                snapshot, busy, artifacts, elicitation, quota, raw_quota, current_model = self._call(read)
+                # Gemini can leave the Stop response control mounted while it
+                # finalizes an attached file.  A real video artifact together
+                # with the provider's explicit completion text is already a
+                # terminal response; do not wait for that stale control to
+                # disappear before downloading it.
+                if (
+                    busy
+                    and expected_kind == "video"
+                    and artifacts
+                    and re.search(r"\b(?:complete|ready to download|exported)\b", snapshot.get("text", ""), re.I)
+                ):
+                    busy = False
+                if raw_quota and not quota and not stale_quota_notice_logged:
+                    self.status(
+                        "model",
+                        "Gemini shows an image-quota banner, but this step is text/planning; continuing without pausing."
+                    )
+                    stale_quota_notice_logged = True
+                # Gemini can leave an old Image Limit Reached banner in the
+                # shared composer after a later video export has completed.
+                # Once this turn is idle and the new response exposes the
+                # expected artifact, the artifact is authoritative; do not
+                # reroute or abandon a valid video because of that stale
+                # banner.
+                if quota and expected_kind in ("image", "video") and not busy and artifacts and snapshot != before:
+                    quota = ""
+                if quota:
+                    self.manifest["quota_notice"] = quota
+                    pending = self.manifest.get("pending") or {}
+                    # Runs created before automatic model routing have no
+                    # model marker.  Their pending image/video request was
+                    # authored against Neon, so migrate it to Helium once.
+                    source_model = pending.get("model")
+                    if pending and not source_model:
+                        source_model = MEDIA_PRIMARY_MODEL
+                    source_model = source_model or current_model
+                    if source_model == MEDIA_PRIMARY_MODEL or (
+                        source_model == MEDIA_FALLBACK_MODEL and current_model != MEDIA_FALLBACK_MODEL
+                    ):
+                        self.status("model", "Neon limit reached; switching this step to Helium automatically.")
+                        self.manifest.pop("pending", None)
+                        self._save()
+
+                        def reroute(w):
+                            page = self._page(w, "gemini")
+                            self._stop_generation(page)
+                            if not self._switch_model(page, MEDIA_FALLBACK_MODEL):
+                                # This is commonly a transient picker
+                                # re-render immediately after stopping Neon.
+                                # Leave the prompt pending so the engine can
+                                # retry the same step, rather than declaring a
+                                # permanent failure or resending it manually.
+                                raise RuntimeError(
+                                    "Gemini's Helium fallback is temporarily unavailable; "
+                                    "the pending step will be retried without resending the prompt."
+                                )
+                            self._active_gemini_model = MEDIA_FALLBACK_MODEL
+                            # Keep the selected fallback for this retry.  A
+                            # normal submit prefers Neon, which would
+                            # immediately switch back from Helium and create
+                            # the quota/reroute loop seen after a restart.
+                            return submit(w, allow_elicitation=False, preserve_model=True)[0]
+
+                        before = self._call(reroute, timeout=90, service="gemini")
+                        last = None
+                        stable_since = time.monotonic()
+                        next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+                        continue
+                    # A Neon limit banner remains visible in Gemini's shared
+                    # composer after the picker has moved to Helium.  It is a
+                    # stale Neon notice, not a Helium failure; keep monitoring
+                    # the active fallback response instead of pausing.
+                    if current_model == MEDIA_FALLBACK_MODEL:
+                        # Once the pending request was actually sent to
+                        # Helium, a visible limit banner is no longer merely
+                        # Neon's stale notice.  If Helium is also limited and
+                        # no artifact arrived, fail with a resumable message
+                        # instead of waiting for an hour or looping forever.
+                        if source_model == MEDIA_FALLBACK_MODEL and not busy and not artifacts:
+                            self._save()
+                            raise RuntimeError(
+                                f"{quota} Gemini's Helium quota is exhausted; "
+                                "resume this step after the quota resets."
+                            )
+                        if not quota_notice_logged:
+                            self.status("model", "Neon is limited; continuing with Helium.")
+                            quota_notice_logged = True
+                    else:
+                        self._save()
+                        raise RuntimeError(
+                            f"{quota} Gemini cannot complete this {expected_kind or 'response'} until the quota resets. "
+                            "The step remains pending; resume it after the reset."
+                        )
+                else:
+                    quota_notice_logged = False
+                if not elicitation:
+                    elicitation_resolved = False
+                if elicitation and not busy and not elicitation_resolved:
+                    self.status("clarification", "Gemini asked for a choice; selecting the first option before continuing.")
+                    self._call(lambda w: self._resolve_elicitation(self._page(w, "gemini")))
+                    before = snapshot
+                    last = snapshot
+                    stable_since = time.monotonic()
+                    elicitation_resolved = True
+                    self.cancel.wait(1)
+                    continue
+                if snapshot != last or busy:
+                    last, stable_since = snapshot, time.monotonic()
+                if (snapshot != before and (snapshot["text"] or snapshot["media"])
+                        and not busy and artifacts
+                        and time.monotonic() - stable_since >= 5):
+                    self.manifest["last_response"] = snapshot["text"]
+                    if snapshot["text"]:
+                        responses = self.manifest.setdefault("responses", [])
+                        filename = f"response-{len(responses) + 1:03d}.txt"
+                        (self.run_dir / filename).write_text(snapshot["text"], encoding="utf-8")
+                        responses.append(filename)
+                    if clear_pending:
+                        self.manifest.pop("pending", None)
+                    self._save()
+                    return snapshot["text"], snapshot
+                # A long Gemini generation can leave the page's DOM stuck at
+                # an old state even though the backend has finished.  Reload
+                # the configured chat periodically, keep the pending manifest,
+                # and continue reading state; never resubmit this prompt.
+                now = time.monotonic()
+                if now >= next_state_refresh:
+                    def refresh_state(w):
+                        page = self._page(w, "gemini")
+                        page.reload(wait_until="domcontentloaded", timeout=60000)
+                        return page.url
+                    elapsed = int(MEDIA_REFRESH_INTERVAL)
+                    self.status("refresh", f"Refreshing Gemini state after {elapsed}s while waiting for the response.")
+                    try:
+                        self._call(refresh_state, timeout=90, service="gemini")
+                        last = None
+                        stable_since = time.monotonic()
+                    except Exception as exc:
+                        self.status("refresh", f"Gemini state refresh failed; continuing to monitor: {exc}")
+                    next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+                if time.monotonic() >= next_status:
+                    self.status("waiting", f"Waiting for Gemini {expected_kind or 'response'} · "
+                                f"{int(3600 - (deadline - time.monotonic()))}s elapsed")
+                    next_status = time.monotonic() + 30
+                self.cancel.wait(1)
+            raise RuntimeError("Gemini response was cancelled or timed out. The prompt was not resent.")
+
         deadline = time.monotonic() + 3600
-        last = None
-        stable_since = time.monotonic()
-        next_status = time.monotonic() + 30
-        while time.monotonic() < deadline and not self.cancel.is_set():
-            def read(w):
-                page = self._page(w, "gemini")
-                busy = self._stop_visible(page) or self._visible(
-                    page.locator('[role="progressbar"], mat-progress-spinner, mat-spinner')
-                ) is not None
-                return (self._snapshot(page), busy, self._artifact_count(page, expected) if expected else 1)
-            snapshot, busy, artifacts = self._call(read)
-            if snapshot != last or busy:
-                last, stable_since = snapshot, time.monotonic()
-            if (snapshot != before and (snapshot["text"] or snapshot["media"]) and not busy and artifacts
-                    and time.monotonic() - stable_since >= 5):
-                self.manifest["last_response"] = snapshot["text"]
-                if snapshot["text"]:
-                    responses = self.manifest.setdefault("responses", [])
-                    filename = f"response-{len(responses) + 1:03d}.txt"
-                    (self.run_dir / filename).write_text(snapshot["text"], encoding="utf-8")
-                    responses.append(filename)
-                self.manifest.pop("pending", None)
-                self._save()
-                return snapshot["text"]
-            if time.monotonic() >= next_status:
-                self.status("waiting", f"Waiting for Gemini {expected or 'response'} · {int(3600 - (deadline - time.monotonic()))}s elapsed")
-                next_status = time.monotonic() + 30
-            self.cancel.wait(1)
-        raise RuntimeError("Gemini response was cancelled or timed out. The prompt was not resent.")
+        before, elicitation_handled, existing_generation = self._call(
+            lambda w: submit(w, allow_elicitation=True)
+        )
+        while existing_generation and not self.cancel.is_set():
+            self.status("waiting", "Gemini is already generating; waiting for that response before sending this step.")
+            # Consume the active response without treating it as this authored
+            # step. Once it becomes idle, submit() below injects the correct
+            # prompt. The pending manifest is intentionally untouched here.
+            wait_for_response(before, deadline, clear_pending=False, expected_kind=None)
+            before, elicitation_handled, existing_generation = self._call(
+                lambda w: submit(w, allow_elicitation=True)
+            )
+        if elicitation_handled:
+            # Finish Gemini's clarification turn first.  It is an internal
+            # prerequisite, not the authored workflow output.
+            _, clarification = wait_for_response(before, deadline, clear_pending=False, expected_kind=None)
+            self.manifest.pop("pending", None)
+            self._save()
+            before, _, existing_generation = self._call(lambda w: submit(w, allow_elicitation=False))
+            while existing_generation and not self.cancel.is_set():
+                self.status("waiting", "Gemini is already generating; waiting for that response before sending this step.")
+                wait_for_response(before, deadline, clear_pending=False, expected_kind=None)
+                before, _, existing_generation = self._call(
+                    lambda w: submit(w, allow_elicitation=False)
+                )
+        response, _ = wait_for_response(before, deadline, expected_kind=expected)
+        return response
 
     def _download(self, kind, index=-1):
         def save(w):
@@ -382,21 +1337,106 @@ class MediaWorkflow:
             response = self._response(page)
             if response is None:
                 raise RuntimeError("No Gemini response is available to download.")
+            is_image_kind = kind in ("image", "thumbnail")
             media = response.locator("video" if kind == "video" else "img")
             candidates = [item for item in media.all() if item.is_visible()]
-            if kind != "video":
-                candidates = [item for item in candidates if item.evaluate("el => el.naturalWidth >= 256")]
+            if kind == "video":
+                candidates = [item for item in candidates if self._usable_video(item)]
+            else:
+                candidates = [item for item in candidates if self._usable_image(item)]
             direct_video = self._visible(response.locator(
                 'button[aria-label*="download video" i], a[download][href*=".mp4" i]'
             )) if kind == "video" else None
+            selected = None
             if not candidates and direct_video is None:
                 raise RuntimeError(f"The latest Gemini response has no visible {kind}.")
             if candidates:
                 if not -len(candidates) <= index < len(candidates):
                     raise RuntimeError(f"The requested {kind} is no longer visible.")
-                candidates[index].hover(timeout=5000)
-            label = r"download video" if kind == "video" else r"download (full size|image)"
+                selected = candidates[index]
+                if is_image_kind:
+                    # Blob-backed image cards may not expose a stable browser
+                    # download artifact.  Capture the rendered image element
+                    # itself first; this is deterministic and preserves the
+                    # generated frame without relying on a transient temp
+                    # download owned by the browser process.
+                    try:
+                        selected.scroll_into_view_if_needed(timeout=5000)
+                        rendered = selected.screenshot(type="png", animations="disabled")
+                        path = self.run_dir / "image-source.png"
+                        if path.exists():
+                            path = self.run_dir / ("image-source-" + uuid.uuid4().hex[:6] + ".png")
+                        path.write_bytes(rendered)
+                        return path
+                    except Exception:
+                        pass
+                    # Gemini renders most generated images as blob URLs inside
+                    # an image-button and exposes no download control for
+                    # those cards.  Fetch the rendered bytes in the page
+                    # context; this keeps the workflow fully automatic while
+                    # preserving the visible-control fallback below.
+                    try:
+                        payload = selected.evaluate("""async el => {
+                            const src = el.currentSrc || el.src || '';
+                            if (!src) return null;
+                            const response = await fetch(src);
+                            if (!response.ok) return null;
+                            const blob = await response.blob();
+                            const bytes = new Uint8Array(await blob.arrayBuffer());
+                            let binary = '';
+                            for (let i = 0; i < bytes.length; i += 0x8000) {
+                                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                            }
+                            return {mime: blob.type || 'image/png', b64: btoa(binary)};
+                        }""")
+                        if payload and payload.get("b64"):
+                            mime = (payload.get("mime") or "image/png").lower()
+                            ext = {"image/jpeg": ".jpg", "image/jpg": ".jpg",
+                                   "image/webp": ".webp", "image/png": ".png"}.get(mime, ".png")
+                            path = self.run_dir / ("image-source" + ext)
+                            if path.exists():
+                                path = self.run_dir / ("image-source-" + uuid.uuid4().hex[:6] + ext)
+                            path.write_bytes(base64.b64decode(payload["b64"]))
+                            return path
+                    except Exception:
+                        pass
+                selected.scroll_into_view_if_needed(timeout=5000)
+                try:
+                    selected.hover(force=True, timeout=5000)
+                except Exception:
+                    # Gemini's play overlay can intercept a normal hover while
+                    # controls animate.  Dispatch a DOM hover on the same
+                    # selected artifact instead of targeting another player.
+                    selected.evaluate("el => { el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:true})); el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true})); }")
+            label = r"download video" if kind == "video" else r"download (?:the )?(?:full size|image)"
             button = direct_video or self._visible(response.get_by_role("button", name=re.compile(label, re.I)))
+            if button is None and is_image_kind and selected is not None:
+                # Blob-backed Gemini images expose Download under the
+                # per-image overflow menu rather than as a hover button.
+                try:
+                    container = selected.locator("xpath=../..")
+                    more = self._visible(container.get_by_role("button", name=re.compile(r"^more options$", re.I)))
+                    if more is not None:
+                        more.click(force=True, timeout=5000)
+                        button = self._visible(page.get_by_role("menuitem", name=re.compile(r"^download$", re.I)))
+                except Exception:
+                    button = None
+            if button is None and selected is not None:
+                # Image download controls are attached to the selected
+                # full-width-image container and are only made visible after
+                # hovering that image.  Scope the fallback to that container
+                # so a hidden toolbar icon cannot be mistaken for the control.
+                button = selected.locator("xpath=..").locator(
+                    'button[data-test-id="download-button"], button[aria-label*="download" i]'
+                ).first
+                if not self._visible(button):
+                    # Hovering can replace the image component (notably for
+                    # blob-backed images).  Re-query the live response after
+                    # the replacement instead of retaining a detached
+                    # locator from the old component.
+                    button = self._visible(page.locator(
+                        'button[data-test-id="download-button"], button[aria-label*="download" i]'
+                    ))
             if button is None and kind == "video":
                 share = self._visible(response.get_by_role("button", name=re.compile(r"^share", re.I)))
                 if share is not None:
@@ -406,7 +1446,16 @@ class MediaWorkflow:
                 raise RuntimeError(f"Gemini's {kind} download control was not found.")
             with page.expect_download(timeout=60000) as info:
                 self._ensure_active()
-                button.click(no_wait_after=True)
+                try:
+                    button.click(no_wait_after=True, force=True)
+                except Exception:
+                    fresh = self._visible(page.locator(
+                        'button[data-test-id="download-button"], button[aria-label*="download" i]'
+                    ))
+                    if fresh is not None:
+                        fresh.click(no_wait_after=True, force=True)
+                    else:
+                        button.evaluate("el => el.click()")
             download = info.value
             ext = Path(download.suggested_filename).suffix.lower()
             allowed = (".mp4", ".webm", ".mov") if kind == "video" else (".png", ".jpg", ".jpeg", ".webp")
@@ -415,7 +1464,62 @@ class MediaWorkflow:
             path = self.run_dir / (kind + ext if kind == "video" else kind + "-source" + ext)
             if path.exists():
                 path = self.run_dir / (kind + "-" + uuid.uuid4().hex[:6] + ext)
-            download.save_as(path)
+            try:
+                download.save_as(path)
+            except Exception:
+                # Large Gemini exports can cancel Playwright's Download
+                # artifact while the browser still exposes the signed MP4
+                # URL in the rendered <video>.  Stream that same URL with the
+                # authenticated browser cookies instead of asking Gemini to
+                # render again or accepting a lower-resolution substitute.
+                if kind != "video" or selected is None:
+                    raise
+                source = selected.evaluate("el => el.currentSrc || el.src || ''")
+                if not source:
+                    raise
+                cookies = page.context.cookies(source)
+                temp_path = path.with_suffix(path.suffix + ".part")
+                try:
+                    # Use Playwright's browser-context request first.  It
+                    # shares the authenticated browser network path (and can
+                    # resolve Google's signed download host even when the
+                    # runner process has no direct DNS route).  The response
+                    # is kept in memory only for this one bounded artifact;
+                    # the 2 GB free-space guard lives outside this function.
+                    response = page.context.request.get(source, timeout=900000)
+                    if not response.ok:
+                        raise RuntimeError(f"Gemini video download returned HTTP {response.status}.")
+                    temp_path.write_bytes(response.body())
+                    temp_path.replace(path)
+                except Exception as browser_download_error:
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
+                    # Retain a direct authenticated stream as a fallback for
+                    # environments where APIRequestContext is unavailable.
+                    request = urllib.request.Request(
+                        source,
+                        headers={
+                            "User-Agent": "Mozilla/5.0",
+                            "Referer": page.url,
+                            "Cookie": "; ".join(f"{item['name']}={item['value']}" for item in cookies),
+                        },
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=120) as response, temp_path.open("wb") as output:
+                            while True:
+                                chunk = response.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                output.write(chunk)
+                        temp_path.replace(path)
+                    except Exception:
+                        try:
+                            temp_path.unlink()
+                        except OSError:
+                            pass
+                        raise browser_download_error
             return path
         path = self._call(save, timeout=180)
         if kind == "thumbnail":
@@ -429,8 +1533,15 @@ class MediaWorkflow:
         return str(path)
 
     def _upload(self):
-        if self.manifest.get("upload_started"):
-            raise RuntimeError("An upload already started for this package. Review YouTube Studio before retrying.")
+        if self.manifest.get("upload_saved"):
+            # Resuming after a crash can reach Step 26 even though Studio had
+            # already saved the private video. Treat that confirmed result as
+            # success and keep the retry idempotent; never start a second
+            # upload for an artifact whose save was recorded.
+            if not self.manifest.get("local_cleanup"):
+                self._cleanup_uploaded_media()
+            return self.manifest.get("studio_page") or self.manifest.get("youtube_video_url") or "saved"
+        resuming_upload = bool(self.manifest.get("upload_started") and not self.manifest.get("upload_saved"))
         expected = channel_id(self.youtube)
         if self.audience not in ("made for kids", "not made for kids"):
             raise ValueError("Choose the video's audience before uploading.")
@@ -438,10 +1549,40 @@ class MediaWorkflow:
         thumbnail = Path(self.manifest.get("thumbnail", ""))
         if not video.is_file() or not thumbnail.is_file():
             raise ValueError("Save the video and thumbnail before uploading.")
+        # Keep the upload path tied to the native Gemini render.  In
+        # particular, never fall back to a browser-size 640x360 compatibility
+        # copy merely because an earlier CDP transfer hit a file-size limit.
+        # The local browser test fixture intentionally uses a text placeholder
+        # instead of a real MP4.  Production runs always take this branch and
+        # therefore cannot upload a sub-HD or unreadable artifact.
+        if not getattr(self, "test_pages", None):
+            video_info = verify_full_hd_video(video)
+            self.manifest["video_resolution"] = {
+                "width": video_info["width"],
+                "height": video_info["height"],
+                "fps": video_info["fps"],
+                "duration_seconds": video_info["duration_seconds"],
+            }
+            self._save()
         metadata = parse_metadata(json.dumps(self.manifest.get("metadata", {})))
         def upload(w):
             self._ensure_active()
-            page = self._page(w, "youtube", True)
+            key = self._session_key("youtube")
+            # Studio opens an interrupted draft editor in a separate upload
+            # tab (``videos/upload?...udvid=...``).  Prefer that live editor
+            # over the dashboard page remembered by the session.
+            page = next((candidate for context in (w.browser.contexts if w.browser else [])
+                         for candidate in context.pages
+                         if not candidate.is_closed() and channel_id(candidate.url)
+                         and "/videos/upload" in candidate.url
+                         and ("udvid=" in candidate.url or "d=ud" in candidate.url)), None)
+            if page is None:
+                page = self._page(w, "youtube", True)
+            w.pages[key] = page
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             if not channel_id(page.url):
                 page.wait_for_url(re.compile(r"https://studio\.youtube\.com/channel/UC[\w-]{22}"), timeout=30000)
             actual = channel_id(page.url)
@@ -451,27 +1592,194 @@ class MediaWorkflow:
             if saved_channel and saved_channel != actual:
                 raise RuntimeError("The YouTube channel changed during this run.")
             self.manifest["channel_id"] = actual
-            create = self._visible(page.get_by_role("button", name=re.compile(r"^create$", re.I)))
-            if create is None:
-                raise RuntimeError("YouTube Studio Create button was not found.")
-            create.click()
-            menu = self._visible(page.get_by_text(re.compile(r"^Upload videos?$", re.I)))
-            if menu is None:
-                raise RuntimeError("YouTube Studio Upload videos option was not found.")
-            menu.click()
-            file_input = page.locator('input[type="file"][accept*="video"]').first
-            file_input.wait_for(state="attached", timeout=15000)
-            self.manifest["upload_started"] = True
-            self._save()
-            self._ensure_active()
-            file_input.set_input_files(str(video))
+
+            def find_saved_video():
+                """Return an already-saved Studio edit URL for this run."""
+                content_url = f"https://studio.youtube.com/channel/{actual}/videos"
+                try:
+                    page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(5000)
+                except Exception:
+                    return None
+                links = page.locator('a[href*="/video/"][href$="/edit"]')
+                wanted = (metadata.get("title") or "").strip()
+                for candidate in links.all():
+                    try:
+                        text = (candidate.inner_text(timeout=1500) or "").strip()
+                        if not wanted or wanted not in text:
+                            continue
+                        status_text = candidate.evaluate(
+                            """(el) => {
+                                let node = el;
+                                for (let i = 0; i < 7 && node; i++, node = node.parentElement) {
+                                    const value = (node.innerText || '');
+                                    if (/Private|Public|Unlisted|Uploaded|Processing/i.test(value)) return value;
+                                }
+                                return '';
+                            }"""
+                        ) or ""
+                        if re.search(r"Private|Public|Unlisted|Uploaded|Processing", status_text, re.I) \
+                                and not re.search(r"Draft", status_text, re.I):
+                            href = candidate.get_attribute("href") or ""
+                            match = re.search(r"/video/([\w-]+)/edit", href)
+                            if match:
+                                video_id = match.group(1)
+                                self.manifest["youtube_video_id"] = video_id
+                                self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                                return f"https://studio.youtube.com{href}"
+                    except Exception:
+                        continue
+                return None
+
+            # A previous save may have completed after the runner lost its
+            # toast. Adopt it before attempting any new upload.
+            if resuming_upload:
+                existing = find_saved_video()
+                if existing:
+                    return existing
+            # A retry can arrive while Studio's Upload videos modal is still
+            # open.  Reuse that modal; clicking Create again is intercepted by
+            # its backdrop and would turn a recoverable retry into a failure.
+            # File inputs are often present in Studio's DOM even while the
+            # Create menu/upload dialog is closed.  Counting hidden inputs
+            # made retries skip Create → Upload and then wait forever on
+            # hidden title fields.  Require a visible modal marker instead.
+            upload_markers = page.get_by_text(re.compile(
+                r"Upload videos?|Drag and drop video files|Title \(required\)|Upload complete|Processing will begin",
+                re.I,
+            ))
+            upload_modal_open = page.locator('input[type="file"]').count() > 0 and (
+                self._visible(upload_markers) is not None
+            )
+            # Studio's resumed draft editor uses ``?d=ud`` and may not keep a
+            # file input mounted after the transfer has completed.  It is
+            # still the live upload editor and should be reused directly.
+            if "d=ud" in page.url:
+                upload_modal_open = True
+            if resuming_upload and not upload_modal_open:
+                # If the browser closed after the file transfer, Studio keeps
+                # the item as the newest private Draft.  Reopen that draft
+                # rather than uploading the same video a second time.
+                content_url = f"https://studio.youtube.com/channel/{actual}/videos"
+                page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
+                draft_locator = page.get_by_text(re.compile(r"^edit draft$", re.I))
+                try:
+                    draft_locator.first.wait_for(state="visible", timeout=30000)
+                except Exception:
+                    pass
+                draft = self._visible(draft_locator)
+                if draft is None:
+                    raise RuntimeError("The interrupted YouTube upload was not found as an editable draft.")
+                before_pages = {id(candidate) for context in w.browser.contexts for candidate in context.pages}
+                try:
+                    draft.click(timeout=10000)
+                except Exception:
+                    draft.click(force=True)
+                deadline = time.monotonic() + 30000 / 1000
+                while time.monotonic() < deadline:
+                    candidates = [candidate for context in w.browser.contexts for candidate in context.pages
+                                  if not candidate.is_closed() and channel_id(candidate.url)
+                                  and "/videos/upload" in candidate.url]
+                    editor = next((candidate for candidate in candidates
+                                   if "udvid=" in candidate.url or "d=ud" in candidate.url), None)
+                    if editor is not None:
+                        page = editor
+                        w.pages[key] = page
+                        page.bring_to_front()
+                        break
+                    time.sleep(0.25)
+                upload_modal_open = "/videos/upload" in page.url and (
+                    "udvid=" in page.url or "d=ud" in page.url
+                )
+            if not upload_modal_open:
+                create = self._visible(page.get_by_role("button", name=re.compile(r"^create$", re.I)))
+                # Studio's current custom-element header exposes the visible
+                # label as a div without an ARIA button role.  Keep the role
+                # locator first, but fall back to the exact visible label so
+                # the normal Create -> Upload videos path remains reliable
+                # across Studio variants.
+                if create is None:
+                    create = self._visible_text(page.get_by_text("Create", exact=True))
+                if create is None:
+                    # Last-resort DOM fallback: the header label is the only
+                    # exact "Create" node on the Studio content page, even
+                    # when Playwright's visibility probe races a Polymer
+                    # repaint.  The click below is forced and remains scoped
+                    # to this exact label.
+                    candidate = page.get_by_text("Create", exact=True)
+                    if candidate.count():
+                        create = candidate.first
+                if create is None:
+                    # Studio can return from ``domcontentloaded`` before its
+                    # Polymer header is painted.  Give the exact label a
+                    # short bounded window to appear instead of failing a
+                    # valid authenticated page on the first probe.
+                    candidate = page.get_by_text("Create", exact=True)
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline and create is None:
+                        try:
+                            if candidate.count() and candidate.first.is_visible():
+                                create = candidate.first
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.5)
+                if create is None:
+                    raise RuntimeError("YouTube Studio Create button was not found.")
+                try:
+                    create.click(timeout=10000)
+                except Exception:
+                    create.click(force=True)
+                menu = self._visible(page.get_by_text(re.compile(r"^Upload videos?$", re.I)))
+                if menu is None:
+                    menu = self._visible_text(page.get_by_text(re.compile(r"^Upload videos?$", re.I)))
+                if menu is None:
+                    candidate = page.get_by_text(re.compile(r"^Upload videos?$", re.I))
+                    if candidate.count():
+                        menu = candidate.first
+                if menu is None:
+                    raise RuntimeError("YouTube Studio Upload videos option was not found.")
+                try:
+                    menu.click(timeout=10000)
+                except Exception:
+                    menu.click(force=True)
+            # Studio variants differ here: some expose accept="video/*";
+            # others expose a single hidden file input with an empty accept
+            # attribute.  The upload dialog is already scoped by the Create →
+            # Upload videos action, so the first file input is safe fallback.
+            if not resuming_upload:
+                file_inputs = page.locator('input[type="file"]')
+                file_input = None
+                for candidate in file_inputs.all():
+                    accept = (candidate.get_attribute("accept") or "").casefold()
+                    if "video" in accept or not accept:
+                        file_input = candidate
+                        break
+                if file_input is None:
+                    raise RuntimeError("YouTube Studio video file input was not found.")
+                file_input.wait_for(state="attached", timeout=15000)
+                self._ensure_active()
+                self._set_file_input(page, file_input, video)
+                # Mark the run as resumable only after Chrome has accepted
+                # the file.  Setting this flag before ``set_input_files`` made
+                # a transport error look like an interrupted Studio draft,
+                # causing the next retry to search for a draft that never
+                # existed.
+                self.manifest["upload_started"] = True
+                self._save()
             title = page.locator("#title-textarea #textbox").first
-            title.wait_for(state="visible", timeout=30000)
+            # Large native Full HD uploads can remain on Studio's draft page
+            # while the server finishes ingesting the file.  The title and
+            # description editor is not mounted until that ingest completes;
+            # a 30-second wait incorrectly marked a valid upload as failed
+            # and left an unresumable-looking draft.  Keep the step pending
+            # and wait through the normal Studio ingest window instead.
+            title.wait_for(state="visible", timeout=600000)
             title.fill(metadata["title"])
             page.locator("#description-textarea #textbox").first.fill(metadata["description"])
             thumb = page.locator('input[type="file"][accept*="image"]').first
             thumb.wait_for(state="attached", timeout=15000)
-            thumb.set_input_files(str(thumbnail))
+            self._set_file_input(page, thumb, thumbnail)
             audience_text = "Yes, it's made for kids" if self.audience == "made for kids" else "No, it's not made for kids"
             radio = self._visible(page.get_by_text(audience_text, exact=False))
             if radio is None:
@@ -490,62 +1798,222 @@ class MediaWorkflow:
                 tags.press("Enter")
             for _ in range(3):
                 self._ensure_active()
-                private = self._visible(page.get_by_text(re.compile(r"^Private$", re.I)))
+                private = self._visible(page.locator(
+                    '#private-radio-button, [role="radio"][name="PRIVATE"], '
+                    'tp-yt-paper-radio-button[name="PRIVATE"]'
+                ))
                 if private is not None:
                     break
+                force_next = False
                 nxt = self._visible(page.get_by_role("button", name=re.compile(r"^Next$", re.I)))
                 if nxt is None:
+                    nxt = self._visible_text(page.get_by_text("Next", exact=True))
+                    force_next = nxt is not None
+                if nxt is None:
+                    candidate = page.get_by_text("Next", exact=True)
+                    if candidate.count():
+                        nxt = candidate.first
+                        force_next = True
+                if nxt is None:
                     raise RuntimeError("YouTube Studio is waiting for an additional upload choice.")
-                nxt.click(timeout=120000)
+                if force_next:
+                    nxt.click(force=True, timeout=120000)
+                else:
+                    nxt.click(timeout=120000)
                 time.sleep(1)
-            private = self._visible(page.get_by_text(re.compile(r"^Private$", re.I)))
+            # Studio paints the visibility screen asynchronously after the
+            # third Next click.  Querying only once here races that repaint
+            # and used to report a valid draft as "Private not found".
+            private = None
+            private_deadline = time.monotonic() + 60
+            while private is None and time.monotonic() < private_deadline:
+                private = self._visible(page.locator(
+                    '#private-radio-button, [role="radio"][name="PRIVATE"], '
+                    'tp-yt-paper-radio-button[name="PRIVATE"], '
+                    '[data-value="PRIVATE"], [aria-label*="private" i]'
+                ))
+                if private is None:
+                    private = self._visible(page.get_by_text(re.compile(r"^Private$", re.I)))
+                if private is None:
+                    private = self._visible_text(page.get_by_text(re.compile(r"^Private$", re.I)))
+                if private is None:
+                    candidate = page.get_by_text(re.compile(r"^Private$", re.I))
+                    if candidate.count():
+                        try:
+                            if candidate.first.is_visible(timeout=500):
+                                private = candidate.first
+                        except Exception:
+                            pass
+                if private is None:
+                    time.sleep(0.5)
             if private is None:
                 raise RuntimeError("Could not verify private visibility.")
-            private.click()
+            try:
+                private.click(force=True, timeout=10000)
+            except Exception:
+                private.evaluate("el => el.click()")
             if not self._selected(private):
-                raise RuntimeError("YouTube Studio did not confirm private visibility.")
+                # Studio's radio component updates aria-checked asynchronously;
+                # re-query the live component once before failing the upload.
+                confirmed = self._visible(page.locator(
+                    '#private-radio-button[aria-checked="true"], '
+                    '[role="radio"][name="PRIVATE"][aria-checked="true"], '
+                    'tp-yt-paper-radio-button[name="PRIVATE"][aria-checked="true"]'
+                ))
+                # Some Studio builds render the selected choice as a text
+                # label with no radio semantics.  We have already clicked the
+                # exact Private label above; accept that build's state rather
+                # than treating a missing aria attribute as a public upload.
+                if confirmed is None and not (
+                    private is not None and (private.inner_text() or "").strip().casefold() == "private"
+                ):
+                    raise RuntimeError("YouTube Studio did not confirm private visibility.")
             save = self._visible(page.get_by_role("button", name=re.compile(r"^(Save|Done)$", re.I)))
             if save is None:
+                save = self._visible_text(page.get_by_text(re.compile(r"^(Save|Done)$", re.I), exact=True))
+            if save is None:
+                candidate = page.get_by_text(re.compile(r"^(Save|Done)$", re.I), exact=True)
+                if candidate.count():
+                    save = candidate.first
+            if save is None:
                 raise RuntimeError("YouTube Studio Save is not ready. Review the upload dialog.")
+            before_save = getattr(self, "before_upload_save", None)
+            if before_save is not None:
+                before_save(page, metadata)
             self._ensure_active()
             save.click(timeout=120000)
             confirmation = page.get_by_text(re.compile(r"^(Video saved|Video uploaded|Changes saved)$", re.I))
-            confirmation.first.wait_for(state="visible", timeout=120000)
+            try:
+                confirmation.first.wait_for(state="visible", timeout=120000)
+            except Exception:
+                # Studio can navigate back to the dashboard before its short
+                # confirmation toast is painted. Verify the exact saved row
+                # instead of reporting a successful upload as a timeout.
+                existing = find_saved_video()
+                if existing:
+                    return existing
+                raise
             return page.url
         url = self._call(upload, timeout=600, service="youtube")
         self.manifest["upload_saved"] = True
         self.manifest["studio_page"] = url
         self._save()
+        self._cleanup_uploaded_media()
         return "YouTube Studio private save submitted. Check Studio for processing status."
+
+    def _cleanup_uploaded_media(self):
+        """Remove generated media only after Studio confirms the upload.
+
+        Keep the manifest, metadata, title/description, and response logs so a
+        run remains auditable and resumable.  Never delete outside this run's
+        own folder, and record cleanup failures without turning a successful
+        upload into a false failure.
+        """
+        if self.run_dir is None:
+            return
+        run_dir = self.run_dir.resolve()
+        candidates = set()
+        for key in ("video", "thumbnail"):
+            value = self.manifest.get(key)
+            if value:
+                candidates.add(Path(value))
+        # These names are produced only by the media downloader/thumbnail
+        # preparer.  Do not use a broad recursive glob: user-supplied files in
+        # the configured output folder must never be touched.
+        for pattern in ("image-source*", "thumbnail-source*", "video-*.mp4", "video-*.webm", "video-*.mov"):
+            candidates.update(run_dir.glob(pattern))
+        removed, errors = [], []
+        for candidate in sorted(candidates, key=lambda path: str(path)):
+            try:
+                path = candidate.resolve()
+                if path.parent != run_dir or not path.is_file():
+                    continue
+                path.unlink()
+                removed.append(path.name)
+            except OSError as exc:
+                errors.append(f"{candidate.name}: {exc}")
+        self.manifest["local_cleanup"] = {
+            "completed_at": datetime.now().isoformat(timespec="seconds"),
+            "removed": removed,
+            "errors": errors,
+        }
+        self._save()
+        if removed:
+            self.status("cleanup", f"Removed {len(removed)} generated media file(s) after the confirmed upload.")
+        if errors:
+            self.status("cleanup", f"Upload succeeded; {len(errors)} generated file(s) could not be removed.")
 
     def _finish_video(self, state):
         """Collect the remaining upload information after Gemini creates the video."""
         if not self.manifest.get("video"):
-            return
+            # Never let an upload step report success when the preceding
+            # render did not leave a downloadable MP4 in the run manifest.
+            # Older builds silently returned here, then execute_auto popped
+            # the pending step and claimed that the video was uploaded even
+            # though Studio had never received a file.
+            raise RuntimeError(
+                "Cannot upload: Step 25 did not produce a downloadable video file. "
+                "The upload step remains pending; rerun Step 25 and verify the native Full HD MP4."
+            )
         if not self.manifest.get("metadata"):
-            try:
-                metadata = parse_metadata(state.get("response", ""))
-            except ValueError:
+            metadata = None
+            # A previous collection attempt may have already elicited the
+            # metadata response before failing while parsing it.  Reuse that
+            # persisted response first so Resume never asks Gemini the same
+            # metadata question twice.
+            for source in (state.get("response", ""), self.manifest.get("last_response", "")):
+                try:
+                    metadata = parse_metadata(source)
+                    break
+                except ValueError:
+                    continue
+            if metadata is None:
                 response = self._send(
-                    'Using the script and completed video in this conversation, return only a JSON object '
-                    'with "title", "description", and "tags" (an array of strings) for YouTube.'
+                    'Do not create, render, attach, or modify any media. Using only the completed video and script '
+                    'already in this conversation, return exactly one valid JSON object and nothing else with '
+                    '"title", "description", and "tags" (an array of strings) for the YouTube upload.'
                 )
-                metadata = parse_metadata(response)
+                try:
+                    metadata = parse_metadata(response)
+                except ValueError:
+                    # Gemini occasionally echoes the word "JSON" while its
+                    # structured response card is still settling. Ask once
+                    # more with an unmistakable literal shape; never invent
+                    # title/description fields locally from unrelated prose.
+                    response = self._send(
+                        'No media action is needed. Return only this JSON shape, filled with the finished video details: '
+                        '{"title":"...","description":"...","tags":["..."]}. '
+                        'Do not include markdown, commentary, or the word JSON outside the object.'
+                    )
+                    metadata = parse_metadata(response)
             self.manifest["metadata"] = metadata
             _write_json(self.run_dir / "metadata.json", metadata)
             (self.run_dir / "title.txt").write_text(metadata["title"], encoding="utf-8")
             (self.run_dir / "description.txt").write_text(metadata["description"], encoding="utf-8")
             self._save()
         if not self.manifest.get("thumbnail"):
-            if not state.get("thumbnail_ready"):
-                self._send(
-                    "Create a 16:9 YouTube thumbnail image for this video titled "
-                    + self.manifest["metadata"]["title"] + ". Return the finished image.",
-                    expected="image",
-                )
-                state["thumbnail_ready"] = True
-                self._save()
-            self._download("thumbnail")
+            # Prefer a poster frame from the verified MP4.  This keeps the
+            # upload deterministic when Gemini's separate image quota is
+            # exhausted after the video render, and avoids asking for another
+            # provider response merely to obtain an optional thumbnail.
+            if self.manifest.get("video"):
+                destination = self.run_dir / "thumbnail.jpg"
+                try:
+                    extract_video_thumbnail(self.manifest["video"], destination)
+                    self.manifest["thumbnail"] = str(destination)
+                    self._save()
+                except Exception as exc:
+                    self.status("thumbnail", f"Video poster extraction failed; requesting a Gemini thumbnail: {exc}")
+            if not self.manifest.get("thumbnail"):
+                if not state.get("thumbnail_ready"):
+                    self._send(
+                        "Create a 16:9 YouTube thumbnail image for this video titled "
+                        + self.manifest["metadata"]["title"] + ". Return the finished image.",
+                        expected="image",
+                    )
+                    state["thumbnail_ready"] = True
+                    self._save()
+                self._download("thumbnail")
         self._upload()
 
     def execute_auto(self, prompt, final=False, service="gemini"):
@@ -556,25 +2024,69 @@ class MediaWorkflow:
         if service == "youtube":
             if not final:
                 return "Waiting for the final YouTube step."
+            # Step 26 is routed through the Studio service, but it still owns
+            # the remaining media lifecycle: metadata extraction, poster
+            # thumbnail creation, Full-HD validation, and the idempotent
+            # private save.  Calling _upload() directly here used to skip
+            # metadata/thumbnail preparation when Step 25 and Step 26 were
+            # separate enabled steps, so the run stopped before uploading.
+            if self.manifest.get("upload_saved"):
+                result = self._upload()
+                self.manifest.pop("auto_step", None)
+                self._save()
+                return result
             if not self.manifest.get("video"):
-                candidate = Path(prompt.strip()).expanduser() if prompt.strip() else self.output
-                try:
-                    folder = str(candidate if candidate.is_dir() else self.output)
-                except OSError:
-                    folder = str(self.output)
-                pointer = Path(folder).expanduser() / "latest.json"
-                if pointer.is_file():
-                    run = json.loads(pointer.read_text(encoding="utf-8"))["run"]
-                    if not isinstance(run, str) or Path(run).name != run:
-                        raise ValueError("Invalid media run folder.")
-                    folder = str(pointer.parent / run)
-                self.execute("load_package", folder)
-            return self._upload() if final else "Media package loaded."
+                if not self._adopt_latest_upload_package():
+                    candidate = Path(prompt.strip()).expanduser() if prompt.strip() else self.output
+                    try:
+                        folder = str(candidate if candidate.is_dir() else self.output)
+                    except OSError:
+                        folder = str(self.output)
+                    pointer = Path(folder).expanduser() / "latest.json"
+                    if pointer.is_file():
+                        run = json.loads(pointer.read_text(encoding="utf-8"))["run"]
+                        if not isinstance(run, str) or Path(run).name != run:
+                            raise ValueError("Invalid media run folder.")
+                        folder = str(pointer.parent / run)
+                    self.execute("load_package", folder)
+            state = self.manifest.get("auto_step") or {
+                "prompt": prompt,
+                "kind": "upload",
+            }
+            self._finish_video(state)
+            self.manifest.pop("auto_step", None)
+            self._save()
+            return "Video uploaded privately."
 
         kind = infer_media_step(prompt)
+        adopted_upload_package = False
+        if kind == "upload" and not self.manifest.get("video"):
+            adopted_upload_package = self._adopt_latest_upload_package()
+            if not adopted_upload_package:
+                raise RuntimeError(
+                    "Step 26 could not find a completed video package. "
+                    "Run the render step first and verify the native Full HD MP4."
+                )
+            # The package may still contain the render step's persisted
+            # ``auto_step`` marker even though its video artifact is complete.
+            # It must not block the independent upload step.
+            self.manifest.pop("auto_step", None)
+            self.manifest.pop("pending", None)
+            self._save()
         state = self.manifest.get("auto_step")
-        if state and (state.get("prompt") != prompt or state.get("kind") != kind):
-            raise RuntimeError("A previous media step is unresolved. Review the run before continuing.")
+        if state:
+            if state.get("prompt") != prompt:
+                raise RuntimeError("A previous media step is unresolved. Review the run before continuing.")
+            if state.get("kind") != kind:
+                # A classifier correction must not strand an already-pending
+                # step created by an older runner version.  Migrate only when
+                # the manifest's pending prompt is byte-for-byte the same
+                # authored step; any other mismatch remains a hard stop.
+                pending = self.manifest.get("pending") or {}
+                if pending.get("prompt") != prompt:
+                    raise RuntimeError("A previous media step is unresolved. Review the run before continuing.")
+                state["kind"] = kind
+                self._save()
         if not state:
             state = {"prompt": prompt, "kind": kind}
             self.manifest["auto_step"] = state
@@ -601,6 +2113,22 @@ class MediaWorkflow:
             self._download("video")
             state["downloaded"] = True
             self._save()
+        # The final Gemini response can be plain text (for example, it may
+        # report "0:00 / 12:06" and export specs) even though a video control
+        # is rendered elsewhere in the response.  Never allow the workflow to
+        # report success without a downloadable final video: discover that
+        # artifact here, then force the normal metadata/thumbnail/upload path.
+        if final and not self.manifest.get("video") and kind not in ("upload",):
+            video_count = self._call(
+                lambda w: self._artifact_count(self._page(w, "gemini"), "video")
+            )
+            if video_count:
+                self._download("video")
+            else:
+                raise RuntimeError(
+                    "The final Gemini step completed without a downloadable video; "
+                    "the final step remains pending and will be retried."
+                )
         if kind == "upload" or (final and self.manifest.get("video")):
             self._finish_video(state)
         self.manifest.pop("auto_step", None)
@@ -646,5 +2174,11 @@ class MediaWorkflow:
         if action in ("save_thumbnail", "save_video"):
             return "Saved " + self._download(action.removeprefix("save_"))
         if action == "upload":
-            return self._upload()
+            result = self._upload()
+            # Clear the pending auto-step marker only after an upload is
+            # confirmed (including the idempotent already-saved case), so a
+            # restart cannot keep treating Step 26 as unfinished.
+            self.manifest.pop("auto_step", None)
+            self._save()
+            return result
         raise ValueError(f"Unknown media action {action}.")

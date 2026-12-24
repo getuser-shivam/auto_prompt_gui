@@ -571,13 +571,12 @@ class AutoPromptGUI:
         self._media_frame = tk.Frame(config_bar, bg=COLORS["bg_card"])
         self._media_youtube_var = tk.StringVar(value=YOUTUBE_HOME)
         self._media_output_var = tk.StringVar()
-        # "Auto-detect" follows the model already selected in Gemini.  The
-        # explicit Neon/Helium choices are only applied when the user asks for
-        # one; there is no hidden fallback to a different model.
-        self._media_model_var = tk.StringVar(value="Auto-detect")
-        # Chrome's signed-in profile is the supported media session.  It is
-        # attached through chrome://inspect rather than a disposable runner
-        # profile so Gemini and YouTube keep the user's existing accounts.
+        # Media model routing is automatic: prefer Neon and fall back to
+        # Helium when Gemini reports Neon's limit.  Keep this internal value
+        # only for migrating older settings; do not expose a selector here.
+        self._media_model_var = tk.StringVar(value="Automatic (Neon → Helium)")
+        # Media uses the same persistent managed Playwright profile as Google
+        # AI Studio; it never depends on chrome://inspect consent dialogs.
         self._media_browser_var = tk.StringVar(value="Chrome")
         # Media uploads are always private and not made for kids.  Keep this as
         # an internal value for the upload bridge, but do not expose a selector
@@ -591,8 +590,6 @@ class AutoPromptGUI:
         tk.Entry(media_row, textvariable=self._media_youtube_var, bg=COLORS["bg_input"],
                  fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat").pack(
                      side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
-        tk.Button(media_row, text="Open YouTube Studio", command=lambda: self._open_media("youtube"),
-                  bg=COLORS["bg_input"], fg=COLORS["cyan"], relief="flat").pack(side=tk.LEFT, padx=4)
         media_options = tk.Frame(self._media_frame, bg=COLORS["bg_card"])
         self._media_options_row = media_options
         media_options.pack(fill=tk.X, pady=3)
@@ -608,12 +605,8 @@ class AutoPromptGUI:
         ttk.Combobox(media_options, textvariable=self._media_browser_var,
                      values=("Chrome", "Edge"), state="readonly", width=8).pack(side=tk.LEFT)
         self._media_model_frame = tk.Frame(media_options, bg=COLORS["bg_card"])
-        self._media_model_frame.pack(side=tk.LEFT)
-        tk.Label(self._media_model_frame, text="Model", bg=COLORS["bg_card"],
-                 fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
-        ttk.Combobox(self._media_model_frame, textvariable=self._media_model_var,
-                     values=("Auto-detect", "Neon", "Helium"),
-                     state="readonly", width=11).pack(side=tk.LEFT)
+        # Deliberately not packed: model choice belongs to the automatic
+        # Gemini routing policy, not to a manual runner control.
         tk.Label(media_options, text="Audience: not made for kids", bg=COLORS["bg_card"],
                  fg=COLORS["text_dim"]).pack(side=tk.LEFT, padx=4)
         tk.Button(media_options, text="Save settings", command=self._save_media_settings,
@@ -844,6 +837,16 @@ class AutoPromptGUI:
             state="disabled",
         )
         self._stop_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._reset_steps_btn = tk.Button(
+            ctrl_frame, text="↺ Reset steps", font=("Segoe UI", 9),
+            bg=COLORS["bg_card"], fg=COLORS["yellow"],
+            activebackground=COLORS["yellow"], activeforeground="#000000",
+            relief="flat", bd=0, padx=10, pady=4,
+            command=self._reset_steps,
+            state="disabled",
+        )
+        self._reset_steps_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         clear_btn = tk.Button(
             ctrl_frame, text="Clear", font=("Segoe UI", 9),
@@ -1288,9 +1291,7 @@ class AutoPromptGUI:
             self._studio_url_var.set(studio_url)
             self._media_youtube_var.set(target.get("youtube_url", YOUTUBE_HOME))
             self._media_output_var.set(target.get("media_output", ""))
-            saved_model = target.get("media_model", "Auto-detect")
-            # Migrate the old label without changing the selected workflow.
-            self._media_model_var.set("Auto-detect" if saved_model == "Current" else saved_model)
+            self._media_model_var.set("Automatic (Neon → Helium)")
             self._media_browser_var.set(target.get("media_browser", "Chrome"))
             self._media_audience_var.set("not made for kids")
             self._on_editor_change()
@@ -1323,7 +1324,7 @@ class AutoPromptGUI:
                 browser_url=self._studio_url_var.get().strip(),
                 youtube_url=self._media_youtube_var.get().strip(),
                 media_output=self._media_output_var.get().strip(),
-                media_model=self._media_model_var.get().strip(),
+                media_model="Automatic (Neon → Helium)",
                 media_browser=self._media_browser_var.get(),
                 media_audience="not made for kids",
             )
@@ -1423,14 +1424,17 @@ class AutoPromptGUI:
         editor = self._get_selected_editor_key()
         primary = self._studio_url_var.get().strip()
         youtube = self._media_youtube_var.get().strip() if editor == "gemini" else primary
-        return bridge.configure_media(
+        media = bridge.configure_media(
             gemini=primary if editor == "gemini" else GEMINI_HOME,
             youtube=youtube,
             output=self._media_output_var.get().strip() or str(default_output(wf_name)),
-            model="" if self._media_model_var.get() in ("Current", "Auto-detect") else self._media_model_var.get(),
+            # Gemini model selection is handled internally by MediaWorkflow;
+            # never pass a user-selected model from the runner UI.
+            model="",
             browser=self._media_browser_var.get(),
             audience="not made for kids",
         )
+        return media
 
     def _open_media(self, service):
         if not self._active_workflow:
@@ -2111,12 +2115,113 @@ class AutoPromptGUI:
     # EXECUTION
     # ═══════════════════════════════════════════════════
 
+    def _workflow_checkpoint_path(self) -> Path:
+        return Path(self.WORKFLOW_SAVE_DIR) / "workflow_checkpoints.json"
+
+    def _recover_media_manifest_checkpoint(self, engine, workflow, wf_name: str):
+        """Recover a media step from the last manifest created by an older runner build.
+
+        Media generation can legitimately run for many minutes.  The manifest is
+        already written before each Gemini prompt, so it is a safe source of the
+        unfinished step when the application was closed before the new sidecar
+        checkpoint feature had a chance to run.
+        """
+        target = self._workflow_target_settings.get(wf_name, {})
+        output = str(target.get("media_output") or "").strip()
+        root = Path(output).expanduser() if output else default_output(wf_name)
+        pointer = root / "latest.json"
+        try:
+            if not pointer.exists():
+                return
+            pointer_data = json.loads(pointer.read_text(encoding="utf-8"))
+            run_name = pointer_data.get("run")
+            if not isinstance(run_name, str) or Path(run_name).name != run_name:
+                return
+            manifest_path = root / run_name / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pending = manifest.get("pending") or {}
+            state = manifest.get("auto_step") or {}
+            prompt = str(pending.get("prompt") or state.get("prompt") or "").strip()
+            if not prompt:
+                return
+            matches = [
+                index for index, step in enumerate(workflow.steps)
+                if step.enabled and step.prompt.strip() == prompt
+            ]
+            if not matches:
+                return
+            # Several media workflows intentionally repeat an image prompt.
+            # The number of response snapshots is the completed-prompt count,
+            # so prefer that exact boundary instead of always choosing the
+            # first duplicate (which would replay an already finished scene).
+            response_count = len(manifest.get("responses") or [])
+            index = next((candidate for candidate in matches if candidate == response_count), matches[-1])
+            step = workflow.steps[index]
+            if engine.save_resume_checkpoint(workflow, index, "manifest-recovered"):
+                self._log(
+                    f"Recovered media checkpoint from the last manifest: Step {index + 1} ({step.name}).",
+                    "warning",
+                )
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.debug("Media checkpoint recovery skipped for %s: %s", wf_name, exc)
+
+    def _media_checkpoint_matches_step(self, workflow, wf_name: str, step_index: int) -> bool:
+        """Ensure a restored workflow checkpoint belongs to the media run it will resume.
+
+        ``latest.json`` is a convenience pointer and can be replaced by another
+        media session while the workflow sidecar still points at an older step.
+        Resuming that mismatched pair replays the wrong prompt forever and can
+        never reach the final upload.  A pending/auto-step prompt is the strong
+        identity check; manifests without one are accepted for backward
+        compatibility because their last completed response is a valid boundary.
+        """
+        if not (0 <= step_index < len(workflow.steps)):
+            return False
+        target = self._workflow_target_settings.get(wf_name, {})
+        output = str(target.get("media_output") or "").strip()
+        root = Path(output).expanduser() if output else default_output(wf_name)
+        pointer = root / "latest.json"
+        try:
+            if not pointer.is_file():
+                return False
+            pointer_data = json.loads(pointer.read_text(encoding="utf-8"))
+            run_name = pointer_data.get("run")
+            if not isinstance(run_name, str) or Path(run_name).name != run_name:
+                return False
+            manifest_path = root / run_name / "manifest.json"
+            if not manifest_path.is_file():
+                return False
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            state = manifest.get("pending") or manifest.get("auto_step") or {}
+            prompt = str(state.get("prompt") or "").strip()
+            step_prompt = workflow.steps[step_index].prompt.strip()
+            if manifest.get("upload_saved"):
+                # A crash can occur after Studio has saved the private video
+                # but before the workflow engine records Step 26 complete.
+                # Resume that upload step as an idempotent confirmation; do
+                # not discard the checkpoint and adopt a different package.
+                return infer_media_step(step_prompt) == "upload" and (not prompt or prompt == step_prompt)
+            if not prompt:
+                return True
+            return prompt == step_prompt
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return False
+
     def _get_engine(self, wf_name=None):
         if wf_name is None:
             if not self._active_workflow: return self.engine
             wf_name = self._active_workflow.name
         if wf_name not in self.engines:
             e = __import__("workflow_engine").WorkflowEngine()
+            workflow = self._all_workflows.get(wf_name)
+            restored = e.set_checkpoint_path(self._workflow_checkpoint_path(), workflow)
+            if restored is None and workflow is not None:
+                editor_key = self._normalize_editor_key(
+                    self._workflow_target_settings.get(wf_name, {}).get("editor", "")
+                )
+                if editor_key in MEDIA_EDITORS:
+                    self._recover_media_manifest_checkpoint(e, workflow, wf_name)
             e.on_step_start = lambda i, s, w=wf_name: self._on_step_start(i, s, w)
             e.on_step_complete = lambda i, s, r, w=wf_name: self._on_step_complete(i, s, r, w)
             e.on_error = lambda i, s, err, w=wf_name: self._on_step_error(i, s, err, w)
@@ -2227,6 +2332,16 @@ class AutoPromptGUI:
             except ValueError as exc:
                 messagebox.showerror("Media settings", str(exc))
                 return
+            if resume_step_index is not None and not self._media_checkpoint_matches_step(
+                self._active_workflow, wf_name, resume_step_index
+            ):
+                self._log(
+                    "Media checkpoint does not match the latest media run; starting a fresh run "
+                    "instead of replaying another cycle's unfinished prompt.",
+                    "warning",
+                )
+                engine.reset_steps(self._active_workflow)
+                resume_step_index = None
             self._mode_var.set("auto_interact")
         if editor_key == "google_ai_studio" and self._studio_target_busy(wf_name):
             return
@@ -2301,11 +2416,70 @@ class AutoPromptGUI:
         # its response before advancing. Do not prepend README/Git context.
         self._configure_workflow_context(bridge, editor_key)
         engine.auto_retry_failed_steps = editor_key not in ("google_ai_studio", "antigravity", *MEDIA_EDITORS)
+        engine.retry_failed_step_fn = None
         last_media_step = next((s for s in reversed(self._active_workflow.steps) if s.enabled), None)
-        engine.step_execute_fn = (
-            (lambda step, prompt: bridge.execute_media_step(step, prompt, final=step is last_media_step))
-            if editor_key in MEDIA_EDITORS else None
-        )
+        if editor_key in MEDIA_EDITORS:
+            def media_retry_policy(_index, _step, error):
+                """Keep media production alive through provider/browser transients.
+
+                Gemini image/video generations can take longer than a browser
+                wait and can expose a stale quota banner while the fallback is
+                switching.  Those are safe to retry against the same pending
+                manifest.  Stop only for an explicit cancellation, a mismatched
+                pending prompt, or a confirmed upload (which must never duplicate).
+                """
+                text = str(error or "").casefold()
+                terminal = (
+                    "workflow cancelled",
+                    "media workflow cancelled",
+                    "previous media step is unresolved",
+                    "previous gemini prompt is unresolved",
+                    "different media urls",
+                    "upload already started and was saved",
+                    "the quota resets",
+                    "helium quota is exhausted",
+                    "image generation limit",
+                    "enter a full https://",
+                    "choose the video's audience",
+                )
+                if any(marker in text for marker in terminal):
+                    return False
+                # A media upload is a terminal side effect, not a polling
+                # operation.  The old policy returned True forever, so a
+                # transient Studio/Gemini error could produce an endless
+                # "Step 26 Retry .../0" loop and then duplicate the work.
+                # Allow three bounded recovery attempts, then persist the
+                # failed step for an explicit Resume instead.
+                return _step.retry_count < 3
+
+            engine.retry_failed_step_fn = media_retry_policy
+
+            def execute_media_step_once(step, prompt, *, _bridge=bridge, _engine=engine, _wf_name=wf_name):
+                """Execute one media step and stop a repeat after a confirmed upload.
+
+                A media workflow is a production pipeline, not a polling job.  The
+                previous implementation left ``loop_mode`` enabled after the final
+                step uploaded successfully, so the two-minute repeat timer started
+                a second production cycle (and could then fail on quota/fallback).
+                The upload is the terminal side effect for this run; keep the
+                user's repeat preference for future manual starts, but never begin
+                another cycle from the same successful run.
+                """
+                result = _bridge.execute_media_step(step, prompt, final=step is last_media_step)
+                media = getattr(_bridge, "_media_workflow", None)
+                if media is not None and media.manifest.get("upload_saved"):
+                    _engine.loop_mode = False
+                    self.root.after(
+                        0,
+                        self._log,
+                        f"[{_wf_name}] Upload confirmed; stopping the repeat timer so this video is not produced twice.",
+                        "success",
+                    )
+                return result
+
+            engine.step_execute_fn = execute_media_step_once
+        else:
+            engine.step_execute_fn = None
         engine.on_repeat_start = bridge._media_workflow.begin if editor_key in MEDIA_EDITORS else None
         if editor_key == "google_ai_studio":
             self._log("AI Studio uses DOM-only input and completion checks; page errors stop the step without OCR or blind retries.", "info")
@@ -2384,6 +2558,21 @@ class AutoPromptGUI:
 
         # Update loop and stop settings
         engine.loop_mode = self._loop_var.get()
+        # A media workflow ending in upload is a complete production lifecycle,
+        # not a polling job.  Never start another script/render/upload cycle
+        # after the final Studio save, even when an old Repeat setting was
+        # persisted.  The user can explicitly start a fresh run later.
+        enabled_media_steps = [step for step in self._active_workflow.steps if step.enabled]
+        terminal_media_step = enabled_media_steps[-1] if enabled_media_steps else None
+        if (
+            editor_key in MEDIA_EDITORS
+            and terminal_media_step is not None
+            and infer_media_step(terminal_media_step.prompt) == "upload"
+        ):
+            engine.loop_mode = False
+            if self._loop_var.get():
+                self._loop_var.set(False)
+            self._log("One-shot media upload selected: Repeat workflow disabled for this run.", "info")
         engine._steps_since_last_stop = 0
         try:
             mins = float(self._loop_interval_var.get())
@@ -2544,8 +2733,35 @@ class AutoPromptGUI:
         editor_key = self._get_selected_editor_key()
         previous_editor = self.bridge.editor
         if event is not None and previous_editor != editor_key and hasattr(self, "_studio_url_var"):
+            target = self._workflow_target_settings.get(
+                self._active_workflow.name, {}
+            ) if self._active_workflow else {}
             if editor_key in MEDIA_EDITORS:
-                self._studio_url_var.set(GEMINI_HOME if editor_key == "gemini" else YOUTUBE_HOME)
+                # Keep each workflow's saved media targets when the editor
+                # dropdown changes.  The old code replaced them with the
+                # service home page, silently discarding the Gemini chat ID
+                # and YouTube channel ID on the next settings save.
+                if editor_key == "gemini":
+                    candidate = str(target.get("browser_url") or "").strip()
+                    try:
+                        candidate = media_url(candidate, "gemini")
+                    except (ValueError, TypeError):
+                        candidate = GEMINI_HOME
+                    self._studio_url_var.set(candidate)
+                    youtube = str(target.get("youtube_url") or YOUTUBE_HOME).strip()
+                    try:
+                        youtube = media_url(youtube, "youtube")
+                    except (ValueError, TypeError):
+                        youtube = YOUTUBE_HOME
+                    self._media_youtube_var.set(youtube)
+                else:
+                    candidate = str(target.get("youtube_url") or "").strip()
+                    try:
+                        candidate = media_url(candidate, "youtube")
+                    except (ValueError, TypeError):
+                        candidate = YOUTUBE_HOME
+                    self._studio_url_var.set(candidate)
+                    self._media_youtube_var.set(candidate)
             elif editor_key == "google_ai_studio":
                 try:
                     normalize_ai_studio_url(self._studio_url_var.get())
@@ -2677,12 +2893,13 @@ class AutoPromptGUI:
             self._media_frame.pack(fill=tk.X, padx=10, pady=3, before=self._editor_options_row)
             if editor_key == "gemini":
                 self._media_youtube_row.pack(fill=tk.X, before=self._media_options_row)
-                self._media_model_frame.pack(side=tk.LEFT)
+                self._media_model_frame.pack_forget()
             else:
                 self._media_youtube_row.pack_forget()
                 self._media_model_frame.pack_forget()
-            self._open_url_btn.config(text="Connect / Open Media", fg=COLORS["cyan"])
-            self._open_url_btn.pack(side=tk.LEFT, padx=(0, 6))
+            # Media workflows connect themselves on the worker immediately
+            # before each step; no separate action button is required.
+            self._open_url_btn.pack_forget()
             self._use_ocr_cb.pack_forget()
         elif editor_key == "google_ai_studio":
             # For Google AI Studio: Cloud-based web editor, NO local folder input needed or checked
@@ -3068,7 +3285,8 @@ class AutoPromptGUI:
     def _ui_step_retry(self, index: int, name: str, attempt: int, max_retries: int, error: str, elapsed: float = 0.0):
         preview = error[:80].replace("\n", " ") if error else "Execution error"
         self._log(f"⚠️ Step {index + 1} ({name}) failed in {self._format_elapsed(elapsed)}: {preview}", "warning")
-        self._log(f"   🔄 Auto-Rerunning Step {index + 1} (Attempt {attempt}/{max_retries}) before proceeding...", "warning")
+        retry_text = f"Attempt {attempt} (automatic)" if not max_retries else f"Attempt {attempt}/{max_retries}"
+        self._log(f"   🔄 Auto-Rerunning Step {index + 1} ({retry_text}) before proceeding...", "warning")
         self._status_var.set(f"Rerunning Step {index + 1} ({attempt}/{max_retries})...")
         if self._overlay is not None:
             self._overlay.update_status(f"Step {index + 1} Retry {attempt}/{max_retries}: {name}")
@@ -3098,6 +3316,7 @@ class AutoPromptGUI:
         self._pause_btn.config(state="normal" if running else "disabled", text="▶ Resume" if engine.is_paused else "⏸ Pause")
         self._stop_btn.config(state="normal" if running else "disabled")
         self._stop_btn.config(text="⏹ Stop")
+        self._reset_steps_btn.config(state="disabled" if running or not wf_name else "normal")
         self._update_studio_target_controls()
         self._update_git_controls()
         editor_key = self._get_selected_editor_key()
@@ -3105,9 +3324,10 @@ class AutoPromptGUI:
         selected_path = Path(self._project_var.get().strip()).expanduser()
         missing_project = local_editor and not selected_path.is_dir()
         studio_busy = editor_key == "google_ai_studio" and bool(wf_name) and self._studio_target_busy(wf_name)
+        run_label = "⏳  Running" if running else ("▶  Resume" if resume_step is not None else "▶  Run")
         self._run_btn.config(
-            text="▶  Resume" if resume_step is not None else "▶  Run",
-            state="disabled" if not wf_name or self._git_operation_active or missing_project or studio_busy else "normal",
+            text=run_label,
+            state="disabled" if running or not wf_name or self._git_operation_active or missing_project or studio_busy else "normal",
         )
         if running:
             self._status_var.set(f"{'Paused' if engine.is_paused else 'Running'}: {wf_name}")
@@ -3120,13 +3340,44 @@ class AutoPromptGUI:
             elif resume_step is not None:
                 total = len(self._active_workflow.steps) if self._active_workflow else 0
                 self._progress_var.set((resume_step / total) * 100 if total else 0)
-                self._status_var.set(
-                    f"Failed at Step {resume_step + 1} · Resume retries from this step"
-                )
+                if engine.resume_status == "failed":
+                    self._status_var.set(
+                        f"Failed at Step {resume_step + 1} · Resume retries from this step"
+                    )
+                else:
+                    self._status_var.set(
+                        f"Resume available from Step {resume_step + 1} · click Resume to continue"
+                    )
             else:
                 self._progress_var.set(0)
                 self._status_var.set("Ready")
             self._ai_status_var.set("")
+
+    def _reset_steps(self):
+        """Forget this workflow's previous run counters and resume checkpoint."""
+        workflow = self._active_workflow
+        if workflow is None:
+            return
+        engine = self._get_engine(workflow.name)
+        if engine.is_running:
+            messagebox.showinfo(
+                "Workflow Running",
+                "Stop or finish this workflow before resetting its steps.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Reset steps",
+            f"Reset all step statuses and counters for '{workflow.name}'?\n\n"
+            "This removes its Resume checkpoint and starts the next Run at Step 1.",
+        ):
+            return
+        if not engine.reset_steps(workflow):
+            self._log("Could not reset steps while the workflow is active.", "warning")
+            return
+        self._render_steps()
+        self._update_ui_state()
+        self._save_current_workflow()
+        self._log(f"Reset all steps for '{workflow.name}'. Previous cycle counts were cleared.", "success")
         
     def _on_workflow_bridge_status(self, wf_name: str, status: str, detail: str):
         self.root.after(0, self._ui_workflow_bridge_status, wf_name, status, detail)
@@ -3917,8 +4168,17 @@ class AutoPromptGUI:
         self._load_project_path()
 
     def _on_closing(self):
-        """Save settings before closing"""
+        """Persist active workflow checkpoints and settings before closing."""
         self._stop_connection_monitor()
+        for engine in list(self.engines.values()):
+            try:
+                engine.checkpoint_before_shutdown()
+                if engine.is_running:
+                    # Do not let a daemon worker finish in the background and
+                    # clear the checkpoint after the window has closed.
+                    engine.cancel()
+            except Exception as exc:
+                logger.warning("Could not checkpoint workflow during shutdown: %s", exc)
         self._save_settings()
         self.root.destroy()
 

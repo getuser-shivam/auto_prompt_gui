@@ -522,11 +522,24 @@ foreach ($root in $roots) {
             raise ValueError("DevTools port must be between 1 and 65535.")
         # Chrome 144+ remote debugging enabled from chrome://inspect writes a
         # DevToolsActivePort file but deliberately returns 404 for /json/version.
-        # In that sanctioned mode the file is the authoritative websocket
-        # endpoint; do not probe the legacy HTTP discovery endpoint first.
+        # That listener accepts the browser websocket at /devtools/browser
+        # (without the UUID from the marker).  Older command-line CDP servers
+        # expose /json/version and require the UUID path, so distinguish the
+        # two modes before choosing the endpoint.
         if expected_path:
             if not re.fullmatch(r"/devtools/browser/[0-9a-fA-F-]+", expected_path):
                 raise RuntimeError(f"Port {port} did not return a matching local Chrome DevTools endpoint.")
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            try:
+                connection.request("GET", "/json/version")
+                response = connection.getresponse()
+                if response.status == 404:
+                    return f"ws://127.0.0.1:{port}/devtools/browser"
+            except (OSError, ConnectionError):
+                # Let the normal websocket attach report the actionable error.
+                pass
+            finally:
+                connection.close()
             return f"ws://127.0.0.1:{port}{expected_path}"
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
         try:
@@ -689,6 +702,76 @@ foreach ($root in $roots) {
             return True
 
         return bool(self._execute(_connect, timeout=180.0))
+
+    def connect_managed_url(self, url: str, browser: Optional[str] = "Chrome") -> bool:
+        """Open a Gemini/YouTube URL in the runner-managed Playwright browser.
+
+        Media workflows must not depend on the user's normal Chrome
+        ``chrome://inspect`` server.  That server can display Chrome's external
+        remote-debugging consent sheet and leave the workflow waiting before a
+        prompt is ever sent.  AI Studio already uses the persistent managed
+        browser path, so media uses the same path and the same saved runner
+        profile.  An already attached worker is reused; otherwise the matching
+        managed Chrome/Edge process is started by the existing launcher.
+        """
+        candidate = (url or "").strip()
+        parsed = urlsplit(candidate)
+        allowed_hosts = {"gemini.google.com", "studio.youtube.com"}
+        if parsed.scheme != "https" or parsed.netloc.lower() not in allowed_hosts:
+            raise ValueError("The browser target must be a Gemini or YouTube Studio HTTPS URL.")
+        target = urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, parsed.fragment))
+        preference = (browser or "Chrome").strip() or "Chrome"
+        if preference not in {"Chrome", "Edge"}:
+            raise ValueError("Select Edge or Chrome for the managed media browser.")
+
+        def _connect(w: PlaywrightWorker):
+            attached = None
+            if w.browser is not None:
+                try:
+                    if w.browser.is_connected():
+                        attached = w.browser
+                except Exception:
+                    attached = None
+            if attached is None:
+                errors = []
+                if preference == "Edge":
+                    attached = self._start_managed_browser(w, errors)
+                else:
+                    attached = self._start_managed_chrome_browser(w, errors)
+
+            session_id = self._session_id()
+            page = w.pages.get(session_id)
+            target_parts = urlsplit(target)
+            def matches(candidate):
+                if candidate is None or candidate.is_closed():
+                    return False
+                actual = urlsplit(candidate.url)
+                return (actual.scheme, actual.netloc.lower(), actual.path, actual.query) == (
+                    target_parts.scheme, target_parts.netloc.lower(), target_parts.path, target_parts.query
+                )
+
+            # Reuse an already-open managed page after the runner restarts.
+            # Creating a new tab on every reconnect left several copies of the
+            # same Gemini chat open; a prompt could be typed into one copy
+            # while completion was read from another.
+            if not matches(page):
+                page = next(
+                    (candidate for context in attached.contexts for candidate in context.pages
+                     if matches(candidate)),
+                    None,
+                )
+            if page is None:
+                page = attached.contexts[0].new_page()
+            if not matches(page):
+                page.goto(target, wait_until="domcontentloaded", timeout=60000)
+            w.active_page = page
+            w.pages[session_id] = page
+            w.context = page.context
+            w._connected = True
+            page.bring_to_front()
+            return True
+
+        return bool(self._execute(_connect, timeout=90.0))
 
     def _open_studio_page(
         self, w: PlaywrightWorker, browser, target_url: Optional[str], create: bool, use_blank: bool = False,

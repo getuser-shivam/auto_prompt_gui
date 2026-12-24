@@ -285,8 +285,18 @@ class EditorBridge:
     def execute_media_step(self, step, prompt, *, final=False):
         if self._media_workflow is None:
             raise RuntimeError("Configure the media workflow before starting.")
+        # Media workflows are self-starting.  Connect in the engine worker
+        # immediately before the authored step instead of requiring a separate
+        # GUI button click (or allowing Step 1 to race ahead disconnected).
+        from media_workflow import infer_media_step
+        media_kind = infer_media_step(prompt)
+        service = "youtube" if self._editor == "youtube_studio" or media_kind == "upload" else "gemini"
+        already_saved = media_kind == "upload" and bool(self._media_workflow.manifest.get("upload_saved"))
+        if not already_saved and (service == "gemini" or media_kind == "upload" or final):
+            self._emit_status("connecting", f"Opening {service} in the managed browser before this step.")
+            self._media_workflow.connect(service)
         return self._media_workflow.execute_auto(
-            prompt, final=final, service="youtube" if self._editor == "youtube_studio" else "gemini"
+            prompt, final=final, service=service
         )
 
     @property
