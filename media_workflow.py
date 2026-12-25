@@ -462,6 +462,22 @@ class MediaWorkflow:
         if last is not None and now - last >= MEDIA_REFRESH_INTERVAL:
             def refresh(w):
                 page = self._page(w, service)
+                if service == "youtube":
+                    # Never reload an upload editor or Studio's verification
+                    # dialog.  Reloading a page with unsaved upload metadata
+                    # opens Chrome's "Reload site?" prompt and can strand the
+                    # existing video/thumbnail as an apparently failed draft.
+                    protected = page.locator("ytcp-uploads-dialog, [role='dialog']")
+                    verification = page.get_by_text(re.compile(
+                        r"one-time verification needed|custom thumbnails daily|verify your channel",
+                        re.I,
+                    ))
+                    if protected.count() and self._visible_text(protected) is not None:
+                        self.status("refresh_skip", "Keeping YouTube's upload dialog open; unsaved metadata is protected.")
+                        return page.url
+                    if self._visible_text(verification) is not None:
+                        self.status("refresh_skip", "Keeping YouTube's thumbnail verification dialog open.")
+                        return page.url
                 page.reload(wait_until="domcontentloaded", timeout=60000)
                 return page.url
             self.status("refresh", f"Refreshing {service} before the next step to clear stale page state.")
@@ -1769,8 +1785,13 @@ class MediaWorkflow:
             self.status("upload", detail)
 
         def upload_failed(exc):
-            self.manifest["upload_error"] = str(exc)
-            self.manifest["upload_stage"] = "failed"
+            message = str(exc)
+            self.manifest["upload_error"] = message
+            if re.search(r"one-time verification|custom thumbnail|verify your channel", message, re.I):
+                self.manifest["thumbnail_verification_required"] = True
+                self.manifest["upload_stage"] = "verification_required"
+            else:
+                self.manifest["upload_stage"] = "failed"
             self._save()
 
         def upload(w):
@@ -1812,6 +1833,19 @@ class MediaWorkflow:
                         upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
                         return f"https://studio.youtube.com/video/{video_id}/edit"
                 return None
+            def thumbnail_verification_notice():
+                notice = page.get_by_text(re.compile(
+                    r"one-time verification needed|custom thumbnails daily|verify your channel",
+                    re.I,
+                ))
+                return self._visible_text(notice) is not None
+
+            def require_thumbnail_verification_if_blocked():
+                if thumbnail_verification_notice():
+                    raise RuntimeError(
+                        "YouTube requires one-time channel verification before accepting a custom thumbnail. "
+                        "Complete the verification in Studio, then Resume this step; the existing thumbnail is preserved."
+                    )
             # A publish can succeed while the automation transport is waiting
             # for Studio's short toast.  On the next retry, adopt that visible
             # confirmation instead of reopening the details form or starting a
@@ -1821,6 +1855,7 @@ class MediaWorkflow:
             # reusing the previous cycle's toast would mark a new video as
             # uploaded without sending its MP4.
             if resuming_upload:
+                require_thumbnail_verification_if_blocked()
                 published_marker = self._visible_text(page.get_by_text(
                     re.compile(r"^Video published$", re.I), exact=True
                 ))
@@ -1862,6 +1897,7 @@ class MediaWorkflow:
                 last_report = 0.0
                 while time.monotonic() < deadline:
                     self._ensure_active()
+                    require_thumbnail_verification_if_blocked()
                     try:
                         body = upload_page.locator("body").inner_text(timeout=1500) or ""
                     except Exception:
@@ -2277,6 +2313,7 @@ class MediaWorkflow:
             # and left an unresumable-looking draft.  Keep the step pending
             # and wait through the normal Studio ingest window instead.
             title.wait_for(state="visible", timeout=60000)
+            require_thumbnail_verification_if_blocked()
             upload_stage("metadata", "Entering the title and full description after Studio confirmed the upload.")
             title.fill(metadata["title"])
             description = dialog.locator("#description-textarea #textbox").first
@@ -2348,6 +2385,7 @@ class MediaWorkflow:
                 if thumb is None:
                     raise RuntimeError("YouTube Studio did not expose the thumbnail file input.")
                 self._set_file_input(page, thumb, thumbnail)
+                require_thumbnail_verification_if_blocked()
                 thumbnail_deadline = time.monotonic() + 30
                 accepted_thumbnail = 0
                 while time.monotonic() < thumbnail_deadline:
@@ -2569,6 +2607,7 @@ class MediaWorkflow:
             raise
         self.manifest["upload_saved"] = True
         self.manifest.pop("upload_error", None)
+        self.manifest.pop("thumbnail_verification_required", None)
         self.manifest["studio_page"] = url
         self.manifest["upload_visibility"] = self.visibility
         self._save()

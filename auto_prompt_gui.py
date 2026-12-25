@@ -2441,6 +2441,9 @@ class AutoPromptGUI:
                     "the quota resets",
                     "helium quota is exhausted",
                     "image generation limit",
+                    "one-time channel verification",
+                    "custom thumbnail",
+                    "verify your channel",
                     "enter a full https://",
                     "choose the video's audience",
                 )
