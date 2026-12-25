@@ -240,6 +240,72 @@ class MediaTests(unittest.TestCase):
         }
         self.assertEqual(workflow._upload(), "https://studio.youtube.com/video/test-id/edit")
 
+    def test_upload_identity_binds_video_thumbnail_and_metadata(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("identity", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.begin()
+            video = workflow.run_dir / "video.mp4"
+            thumbnail = workflow.run_dir / "thumbnail.jpg"
+            video.write_bytes(b"one exact video")
+            Image.new("RGB", (1280, 720), "navy").save(thumbnail, quality=90)
+            metadata = {"title": "One video", "description": "One description", "tags": ["one"]}
+
+            identity = workflow._build_upload_identity(video, thumbnail, metadata)
+            self.assertEqual(identity["title"], metadata["title"])
+            self.assertEqual(identity["tags"], metadata["tags"])
+            self.assertEqual(len(identity["video_sha256"]), 64)
+            self.assertEqual(len(identity["thumbnail_sha256"]), 64)
+
+            video.write_bytes(b"a different video")
+            with self.assertRaisesRegex(RuntimeError, "package changed"):
+                workflow._build_upload_identity(video, thumbnail, metadata)
+
+    def test_exact_saved_package_is_reused_instead_of_uploaded_twice(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = MediaWorkflow("old", gemini=GEMINI, youtube=YOUTUBE, output=root)
+            old.begin()
+            video = old.run_dir / "video.mp4"
+            thumbnail = old.run_dir / "thumbnail.jpg"
+            video.write_bytes(b"same exact video")
+            Image.new("RGB", (1280, 720), "black").save(thumbnail, quality=90)
+            metadata = {"title": "Reusable", "description": "Exact package", "tags": ["test"]}
+            identity = old._build_upload_identity(video, thumbnail, metadata)
+            old.manifest.update({
+                "metadata": metadata,
+                "video": str(video),
+                "thumbnail": str(thumbnail),
+                "upload_saved": True,
+                "studio_page": "https://studio.youtube.com/video/already-saved/edit",
+                "youtube_video_url": "https://youtu.be/already-saved",
+            })
+            old._save()
+
+            current = MediaWorkflow("current", gemini=GEMINI, youtube=YOUTUBE, output=root)
+            current.begin()
+            current_video = current.run_dir / "video.mp4"
+            current_thumbnail = current.run_dir / "thumbnail.jpg"
+            current_video.write_bytes(b"same exact video")
+            Image.new("RGB", (1280, 720), "black").save(current_thumbnail, quality=90)
+            current.manifest.update({
+                "metadata": metadata,
+                "video": str(current_video),
+                "thumbnail": str(current_thumbnail),
+            })
+            current._save()
+            computed = current._build_upload_identity(current_video, current_thumbnail, metadata)
+            self.assertEqual(computed, identity)
+            result = current._adopt_saved_upload_by_identity(computed)
+            self.assertEqual(result, old.manifest["studio_page"])
+            self.assertTrue(current.manifest["upload_saved"])
+            self.assertEqual(current.manifest["duplicate_of"], old.run_dir.name)
+            self.assertFalse(current_video.exists())
+            self.assertFalse(current_thumbnail.exists())
+
     def test_cleanup_removes_retry_media_without_touching_audit_files(self):
         with tempfile.TemporaryDirectory() as folder:
             workflow = MediaWorkflow("cleanup", gemini=GEMINI, youtube=YOUTUBE, output=folder)

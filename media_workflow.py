@@ -2,6 +2,7 @@
 
 import atexit
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -201,6 +202,62 @@ def _write_json(path, value):
     temp.replace(path)
 
 
+def _sha256_file(path, chunk_size=4 * 1024 * 1024):
+    """Return a stable content hash for an upload artifact.
+
+    The hash is calculated once before an upload and persisted in the run
+    manifest.  It lets retries prove that the video and thumbnail still belong
+    to the same package instead of silently submitting a replacement file.
+    """
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        while True:
+            chunk = source.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _metadata_fingerprint(metadata):
+    """Hash the exact metadata that is intended for YouTube."""
+    canonical = json.dumps(
+        {
+            "title": metadata["title"],
+            "description": metadata["description"],
+            "tags": list(metadata.get("tags", [])),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_thumbnail(thumbnail):
+    """Validate the exact thumbnail artifact that will be selected in Studio."""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError("Install Pillow to verify the YouTube thumbnail.") from exc
+    path = Path(thumbnail)
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("The thumbnail is larger than YouTube's 2 MB limit.")
+    with Image.open(path) as image:
+        width, height = image.size
+        if width < 640 or height < 360:
+            raise ValueError(
+                f"The thumbnail is {width}x{height}; refusing a thumbnail below 640x360."
+            )
+        ratio = width / height if height else 0
+        if abs(ratio - (16 / 9)) > 0.03:
+            raise ValueError(
+                f"The thumbnail is {width}x{height}; YouTube thumbnails must use a 16:9 aspect ratio."
+            )
+        image.verify()
+    return {"width": width, "height": height, "bytes": path.stat().st_size}
+
+
 def prepare_thumbnail(source, destination):
     try:
         from PIL import Image, ImageOps
@@ -350,6 +407,90 @@ class MediaWorkflow:
 
     def _save(self):
         _write_json(self.run_dir / "manifest.json", self.manifest)
+
+    def _build_upload_identity(self, video, thumbnail, metadata):
+        """Build the immutable identity for one video package.
+
+        A package is not just an MP4: its title, description, tags, and poster
+        are part of the same YouTube upload.  Keeping all of their hashes in
+        the manifest gives resume/retry logic a deterministic comparison and
+        prevents a later cycle from mixing artifacts from another video.
+        """
+        thumbnail_info = verify_thumbnail(thumbnail)
+        identity = {
+            "version": 1,
+            "video_sha256": _sha256_file(video),
+            "thumbnail_sha256": _sha256_file(thumbnail),
+            "metadata_sha256": _metadata_fingerprint(metadata),
+            "title": metadata["title"],
+            "description_sha256": hashlib.sha256(
+                metadata["description"].encode("utf-8")
+            ).hexdigest(),
+            "tags": list(metadata.get("tags", [])),
+            "thumbnail_width": thumbnail_info["width"],
+            "thumbnail_height": thumbnail_info["height"],
+        }
+        previous = self.manifest.get("upload_identity")
+        if previous and previous != identity:
+            raise RuntimeError(
+                "The upload package changed after its identity was recorded. "
+                "Refusing to mix the new video, thumbnail, title, description, or tags with the prior upload; "
+                "reset this run to start a new package."
+            )
+        self.manifest["upload_identity"] = identity
+        self.manifest["upload_validation"] = {
+            "video_sha256": identity["video_sha256"],
+            "thumbnail_sha256": identity["thumbnail_sha256"],
+            "metadata_sha256": identity["metadata_sha256"],
+            "title": identity["title"],
+            "description_sha256": identity["description_sha256"],
+            "tags": identity["tags"],
+            "visibility": self.visibility,
+            "validated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._save()
+        return identity
+
+    def _adopt_saved_upload_by_identity(self, identity):
+        """Reuse a confirmed upload when an exact package was already saved.
+
+        This is deliberately stricter than title matching.  A title can be
+        reused for a different documentary; all artifact/metadata hashes must
+        match before an older YouTube id is adopted.
+        """
+        if self.run_dir is None or not self.output.is_dir():
+            return None
+        for folder in sorted(self.output.iterdir(), key=lambda path: path.stat().st_mtime, reverse=True):
+            if not folder.is_dir() or folder.resolve() == self.run_dir.resolve():
+                continue
+            try:
+                manifest_path = folder / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            if not manifest.get("upload_saved") or manifest.get("upload_identity") != identity:
+                continue
+            target = manifest.get("studio_page") or manifest.get("youtube_video_url")
+            if not target:
+                continue
+            self.manifest.update({
+                "upload_saved": True,
+                "upload_stage": "saved",
+                "upload_visibility": manifest.get("upload_visibility", self.visibility),
+                "studio_page": manifest.get("studio_page", target),
+                "youtube_video_id": manifest.get("youtube_video_id"),
+                "youtube_video_url": manifest.get("youtube_video_url"),
+                "duplicate_of": folder.name,
+                "upload_validation": manifest.get("upload_validation", self.manifest.get("upload_validation")),
+            })
+            self._save()
+            self.status(
+                "duplicate",
+                f"Exact upload package already saved in {folder.name}; reusing its YouTube result.",
+            )
+            self._cleanup_uploaded_media()
+            return target
+        return None
 
     def _adopt_latest_upload_package(self):
         """Adopt the newest complete, unsaved media package for upload-only runs.
@@ -1770,6 +1911,15 @@ class MediaWorkflow:
             }
             self._save()
         metadata = parse_metadata(json.dumps(self.manifest.get("metadata", {})))
+        # Record one immutable identity before touching Studio.  This both
+        # validates the exact native video/thumbnail and binds the complete
+        # metadata set to them.  A resumed run must match the same identity;
+        # a changed file is never silently uploaded under the old title.
+        identity = self._build_upload_identity(video, thumbnail, metadata)
+        if not resuming_upload:
+            duplicate = self._adopt_saved_upload_by_identity(identity)
+            if duplicate:
+                return duplicate
 
         def upload_stage(stage, detail):
             """Persist a human-readable upload checkpoint before each action."""
@@ -2316,6 +2466,14 @@ class MediaWorkflow:
             require_thumbnail_verification_if_blocked()
             upload_stage("metadata", "Entering the title and full description after Studio confirmed the upload.")
             title.fill(metadata["title"])
+            try:
+                actual_title = (title.inner_text(timeout=2000) or "").strip()
+            except Exception:
+                actual_title = ""
+            if actual_title != metadata["title"].strip():
+                raise RuntimeError(
+                    "YouTube Studio did not retain the exact title for this upload; refusing to submit mismatched metadata."
+                )
             description = dialog.locator("#description-textarea #textbox").first
             description.wait_for(state="visible", timeout=30000)
             description_text = metadata["description"]
@@ -2421,7 +2579,20 @@ class MediaWorkflow:
                 tags.fill(", ".join(metadata["tags"]))
                 tags.press("Enter")
                 page.wait_for_timeout(500)
-                upload_stage("tags_verified", "Verified the YouTube tags field.")
+                try:
+                    tag_value = (tags.input_value(timeout=2000) or "").casefold()
+                except Exception:
+                    tag_value = ""
+                try:
+                    tag_container_text = (dialog.locator("#tags-container").inner_text(timeout=2000) or "").casefold()
+                except Exception:
+                    tag_container_text = ""
+                combined_tags = tag_value + " " + tag_container_text
+                if any(tag.casefold() not in combined_tags for tag in metadata["tags"]):
+                    raise RuntimeError(
+                        "YouTube Studio did not retain the exact tags for this upload; refusing to submit mismatched metadata."
+                    )
+                upload_stage("tags_verified", "Verified the exact YouTube tags field.")
             desired_visibility = self.visibility.upper()
             visibility_label = desired_visibility.capitalize()
 
@@ -2536,6 +2707,26 @@ class MediaWorkflow:
                     raise RuntimeError(
                         f"YouTube Studio did not confirm {self.visibility} visibility."
                     )
+            # Everything that can be checked before submission has now been
+            # checked against the same package identity.  Keep this audit
+            # record so a later resume can distinguish a real saved upload
+            # from a fast click that merely closed the dialog.
+            validation = self.manifest.setdefault("upload_validation", {})
+            validation.update({
+                "studio_title": metadata["title"],
+                "studio_description_sha256": hashlib.sha256(
+                    description_text.encode("utf-8")
+                ).hexdigest(),
+                "studio_tags": list(metadata.get("tags", [])),
+                "studio_thumbnail": True,
+                "studio_visibility": self.visibility,
+                "checked_before_save": True,
+            })
+            self._save()
+            upload_stage(
+                "validated",
+                "Validated the same video identity, title, description, tags, thumbnail, and visibility before Save.",
+            )
             # Studio replaces the footer when the Visibility tab paints.  A
             # Save locator captured before that repaint becomes a detached or
             # hidden node; poll the dialog and reacquire the live button just
