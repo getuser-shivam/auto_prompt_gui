@@ -1420,10 +1420,17 @@ class MediaWorkflow:
             stable_since = time.monotonic()
             next_status = time.monotonic() + 30
             next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+            next_quota_probe = 0.0
+            next_quota_status = 0.0
+            quota_hold = False
             elicitation_resolved = False
             quota_notice_logged = False
             stale_quota_notice_logged = False
-            while time.monotonic() < deadline and not self.cancel.is_set():
+            # Quota resets are not workflow failures.  Once a provider limit
+            # is visible, keep this exact authored prompt pending and continue
+            # live checks beyond the ordinary response timeout until the user
+            # explicitly cancels or the provider accepts it.
+            while (time.monotonic() < deadline or quota_hold) and not self.cancel.is_set():
                 def read(w):
                     page = self._page(w, "gemini")
                     busy = self._stop_visible(page) or self._visible(
@@ -1475,6 +1482,7 @@ class MediaWorkflow:
                 if quota and expected_kind in ("image", "video") and not busy and artifacts and snapshot != before:
                     quota = ""
                 if quota:
+                    quota_hold = True
                     self.manifest["quota_notice"] = quota
                     pending = self.manifest.get("pending") or {}
                     # Runs created before automatic model routing have no
@@ -1521,27 +1529,110 @@ class MediaWorkflow:
                     # stale Neon notice, not a Helium failure; keep monitoring
                     # the active fallback response instead of pausing.
                     if current_model == MEDIA_FALLBACK_MODEL:
-                        # Once the pending request was actually sent to
-                        # Helium, a visible limit banner is no longer merely
-                        # Neon's stale notice.  If Helium is also limited and
-                        # no artifact arrived, fail with a resumable message
-                        # instead of waiting for an hour or looping forever.
+                        # A Helium limit is a temporary provider state, not a
+                        # reason to stop the workflow.  Keep the prompt
+                        # pending, refresh the chat every few minutes, and
+                        # probe Neon first so the preferred model is used as
+                        # soon as its limit resets.
                         if source_model == MEDIA_FALLBACK_MODEL and not busy and not artifacts:
-                            self._save()
-                            raise RuntimeError(
-                                f"{quota} Gemini's Helium quota is exhausted; "
-                                "resume this step after the quota resets."
-                            )
+                            now = time.monotonic()
+                            if now >= next_quota_status:
+                                self.status(
+                                    "quota_wait",
+                                    f"{quota} Helium is limited; keeping this step alive and checking Neon again in {int(MEDIA_REFRESH_INTERVAL)}s.",
+                                )
+                                self.manifest["quota_wait"] = {
+                                    "model": MEDIA_FALLBACK_MODEL,
+                                    "next_check_seconds": int(MEDIA_REFRESH_INTERVAL),
+                                    "checked_at": datetime.now().isoformat(timespec="seconds"),
+                                }
+                                self._save()
+                                next_quota_status = now + 30
+                            if now >= next_quota_probe:
+                                def probe_quota(w):
+                                    page = self._page(w, "gemini")
+                                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                                    return (
+                                        self._current_gemini_model(page),
+                                        self._quota_notice(page) if self._quota_applies(expected_kind) else "",
+                                    )
+
+                                try:
+                                    probed_model, probed_quota = self._call(
+                                        probe_quota, timeout=90, service="gemini"
+                                    )
+                                    current_model = probed_model or current_model
+                                    quota = probed_quota
+                                except Exception as exc:
+                                    self.status("quota_wait", f"Realtime quota check failed; retrying: {exc}")
+                                next_quota_probe = now + MEDIA_REFRESH_INTERVAL
+                                if not quota:
+                                    # The limit reset while we were waiting.
+                                    # Re-submit the same pending prompt once;
+                                    # no new workflow step or duplicate prompt
+                                    # is created.
+                                    quota_hold = False
+                                    self.manifest.pop("quota_notice", None)
+                                    self.manifest.pop("quota_wait", None)
+                                    before, _, existing_generation = self._call(
+                                        lambda w: submit(w, allow_elicitation=False)
+                                    )
+                                    last = None
+                                    stable_since = time.monotonic()
+                                    next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+                                    continue
+                                # Prefer Neon whenever its picker becomes
+                                # available; otherwise use Helium only if it
+                                # is currently selectable.
+                                target = (
+                                    MEDIA_PRIMARY_MODEL
+                                    if current_model != MEDIA_PRIMARY_MODEL
+                                    else MEDIA_FALLBACK_MODEL
+                                )
+                                try:
+                                    switched = self._call(
+                                        lambda w: self._switch_model(self._page(w, "gemini"), target),
+                                        timeout=90,
+                                        service="gemini",
+                                    )
+                                except Exception as exc:
+                                    switched = False
+                                    self.status("quota_wait", f"Model availability check failed; retrying: {exc}")
+                                if switched:
+                                    self._active_gemini_model = target
+                                    before, _, existing_generation = self._call(
+                                        lambda w: submit(
+                                            w,
+                                            allow_elicitation=False,
+                                            preserve_model=True,
+                                        )
+                                    )
+                                    last = None
+                                    stable_since = time.monotonic()
+                                    next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+                                    continue
                         if not quota_notice_logged:
                             self.status("model", "Neon is limited; continuing with Helium.")
                             quota_notice_logged = True
                     else:
-                        self._save()
-                        raise RuntimeError(
-                            f"{quota} Gemini cannot complete this {expected_kind or 'response'} until the quota resets. "
-                            "The step remains pending; resume it after the reset."
-                        )
+                        # Keep an unknown/primary-model limit in the same
+                        # realtime hold.  The branch above will probe and
+                        # switch to the alternate model on the next check.
+                        now = time.monotonic()
+                        if now >= next_quota_status:
+                            self.status(
+                                "quota_wait",
+                                f"{quota} {current_model or MEDIA_PRIMARY_MODEL} is limited; keeping this step alive and checking again in {int(MEDIA_REFRESH_INTERVAL)}s.",
+                            )
+                            self.manifest["quota_wait"] = {
+                                "model": current_model or MEDIA_PRIMARY_MODEL,
+                                "next_check_seconds": int(MEDIA_REFRESH_INTERVAL),
+                                "checked_at": datetime.now().isoformat(timespec="seconds"),
+                            }
+                            self._save()
+                            next_quota_status = now + 30
                 else:
+                    quota_hold = False
                     quota_notice_logged = False
                 if not elicitation:
                     elicitation_resolved = False

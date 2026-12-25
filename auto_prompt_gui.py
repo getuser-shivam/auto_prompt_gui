@@ -2419,6 +2419,7 @@ class AutoPromptGUI:
         self._configure_workflow_context(bridge, editor_key)
         engine.auto_retry_failed_steps = editor_key not in ("google_ai_studio", "antigravity", *MEDIA_EDITORS)
         engine.retry_failed_step_fn = None
+        engine.retry_delay_fn = None
         last_media_step = next((s for s in reversed(self._active_workflow.steps) if s.enabled), None)
         if editor_key in MEDIA_EDITORS:
             def media_retry_policy(_index, _step, error):
@@ -2438,9 +2439,6 @@ class AutoPromptGUI:
                     "previous gemini prompt is unresolved",
                     "different media urls",
                     "upload already started and was saved",
-                    "the quota resets",
-                    "helium quota is exhausted",
-                    "image generation limit",
                     "one-time channel verification",
                     "custom thumbnail",
                     "verify your channel",
@@ -2449,15 +2447,42 @@ class AutoPromptGUI:
                 )
                 if any(marker in text for marker in terminal):
                     return False
-                # A media upload is a terminal side effect, not a polling
-                # operation.  The old policy returned True forever, so a
-                # transient Studio/Gemini error could produce an endless
-                # "Step 26 Retry .../0" loop and then duplicate the work.
-                # Allow three bounded recovery attempts, then persist the
-                # failed step for an explicit Resume instead.
+                # Quota banners and Playwright transport stalls are expected
+                # to last minutes, not three seconds.  Keep the exact step
+                # pending and check the live page again rather than stopping
+                # the workflow.  Media upload itself is idempotent, so this
+                # cannot create a duplicate after a confirmed save.
+                persistent = (
+                    "quota",
+                    "resource exhausted",
+                    "rate limit",
+                    "usage limit",
+                    "limit reached",
+                    "helium",
+                    "playwright browser operation did not return",
+                    "worker queue stayed busy",
+                    "browser operation",
+                    "timed out",
+                    "no gemini response",
+                )
+                if any(marker in text for marker in persistent):
+                    return True
                 return _step.retry_count < 3
 
             engine.retry_failed_step_fn = media_retry_policy
+
+            def media_retry_delay(_index, _step, error):
+                text = str(error or "").casefold()
+                if any(marker in text for marker in (
+                    "quota", "resource exhausted", "rate limit", "usage limit",
+                    "limit reached", "helium", "worker queue stayed busy",
+                )):
+                    return 180.0
+                if "playwright" in text or "browser operation" in text or "timed out" in text:
+                    return 30.0
+                return 5.0
+
+            engine.retry_delay_fn = media_retry_delay
 
             def execute_media_step_once(step, prompt, *, _bridge=bridge):
                 """Execute one media step and preserve the user's repeat choice.

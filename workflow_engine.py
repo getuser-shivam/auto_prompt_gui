@@ -182,6 +182,10 @@ class WorkflowEngine:
         # normal retry cap so long-running providers can keep waiting without
         # abandoning a workflow at a transient failure.
         self.retry_failed_step_fn: Optional[Callable[[int, WorkflowStep, str], bool]] = None
+        # Optional target-specific backoff.  Media providers can remain
+        # quota-limited for minutes; a fixed three-second retry would only
+        # hammer the browser and still abandon the workflow later.
+        self.retry_delay_fn: Optional[Callable[[int, WorkflowStep, str], float]] = None
 
         self.on_loop_wait: Optional[Callable[[float], None]] = None
 
@@ -665,7 +669,19 @@ class WorkflowEngine:
                                 except Exception:
                                     pass
 
-                            time.sleep(3.0)  # Recovery backoff
+                            retry_delay = 3.0
+                            if self.retry_delay_fn:
+                                try:
+                                    retry_delay = max(0.0, float(self.retry_delay_fn(i, step, result)))
+                                except Exception:
+                                    retry_delay = 3.0
+                            if retry_delay:
+                                logger.info(
+                                    "Waiting %.0fs before retrying Step %s so the provider/browser can refresh.",
+                                    retry_delay,
+                                    i + 1,
+                                )
+                                time.sleep(retry_delay)
                             # DO NOT increment i! Re-run this exact step!
                             continue
                         else:
