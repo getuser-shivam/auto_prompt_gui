@@ -1930,7 +1930,62 @@ class MediaWorkflow:
                 )
 
             def find_saved_video():
-                """Return an already-saved Studio edit URL for this run."""
+                """Return an already-saved Studio edit URL for this run.
+
+                Studio can show a Public/Processing row underneath the upload
+                modal while the modal URL still contains ``d=ud``.  The old
+                guard refused to inspect that DOM, so a completed upload was
+                retried until the step timed out.  Inspect the current page
+                first; only navigate to the content list when it is safe.
+                """
+                wanted = (metadata.get("title") or "").strip()
+
+                def scan_saved_rows():
+                    links = page.locator('a[href*="/video/"]')
+                    for candidate in links.all():
+                        try:
+                            text = (candidate.inner_text(timeout=1500) or "").strip()
+                            if not wanted or wanted not in text:
+                                continue
+                            status_text = candidate.evaluate(
+                                """(el) => {
+                                    let node = el;
+                                    for (let i = 0; i < 7 && node; i++, node = node.parentElement) {
+                                        const value = (node.innerText || '');
+                                        if (/Private|Public|Unlisted|Uploaded|Processing/i.test(value)) return value;
+                                    }
+                                    return '';
+                                }"""
+                            ) or ""
+                            if not re.search(r"Private|Public|Unlisted|Uploaded|Processing", status_text, re.I) \
+                                    or re.search(r"Draft|Upload interrupted", status_text, re.I):
+                                continue
+                            if self.visibility == "public" and not re.search(
+                                    r"Public|Uploaded|Processing", status_text, re.I):
+                                # Never turn an accidentally private Studio
+                                # draft into a successful public upload.
+                                continue
+                            href = candidate.get_attribute("href") or ""
+                            match = re.search(r"/video/([\w-]+)(?:/edit)?", href)
+                            if match:
+                                video_id = match.group(1)
+                                self.manifest["youtube_video_id"] = video_id
+                                self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                                processing = bool(re.search(r"Processing", status_text, re.I))
+                                upload_stage(
+                                    "saved",
+                                    "YouTube Studio accepted the video; HD processing may continue in the background."
+                                    if processing else
+                                    "YouTube Studio already shows the uploaded video in the channel.",
+                                )
+                                return f"https://studio.youtube.com/video/{video_id}/edit"
+                        except Exception:
+                            continue
+                    return None
+
+                current = scan_saved_rows()
+                if current:
+                    return current
                 # Never navigate away from an active upload editor just to
                 # inspect the content list.  Studio uses ``d=ud`` for both an
                 # interrupted row and a live upload dialog; navigating the
@@ -1954,35 +2009,7 @@ class MediaWorkflow:
                         page.wait_for_timeout(2000)
                     except Exception:
                         return None
-                links = page.locator('a[href*="/video/"][href$="/edit"]')
-                wanted = (metadata.get("title") or "").strip()
-                for candidate in links.all():
-                    try:
-                        text = (candidate.inner_text(timeout=1500) or "").strip()
-                        if not wanted or wanted not in text:
-                            continue
-                        status_text = candidate.evaluate(
-                            """(el) => {
-                                let node = el;
-                                for (let i = 0; i < 7 && node; i++, node = node.parentElement) {
-                                    const value = (node.innerText || '');
-                                    if (/Private|Public|Unlisted|Uploaded|Processing/i.test(value)) return value;
-                                }
-                                return '';
-                            }"""
-                        ) or ""
-                        if re.search(r"Private|Public|Unlisted|Uploaded|Processing", status_text, re.I) \
-                                and not re.search(r"Draft", status_text, re.I):
-                            href = candidate.get_attribute("href") or ""
-                            match = re.search(r"/video/([\w-]+)/edit", href)
-                            if match:
-                                video_id = match.group(1)
-                                self.manifest["youtube_video_id"] = video_id
-                                self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
-                                return f"https://studio.youtube.com{href}"
-                    except Exception:
-                        continue
-                return None
+                return scan_saved_rows()
 
             # A previous save may have completed after the runner lost its
             # toast. Adopt it before attempting any new upload.
