@@ -1016,6 +1016,13 @@ class MediaWorkflow:
         # Existing installs used “Documentary Production N”; include those
         # titles when calculating the next series number.
         numbers.extend(int(value) for value in re.findall(r"Documentary\s+Production\s+(\d+)", haystack, re.I))
+        previous_rollover = self.manifest.get("workspace_rollover") or {}
+        try:
+            previous_number = int(previous_rollover.get("series_number", 0))
+        except (TypeError, ValueError):
+            previous_number = 0
+        if previous_number:
+            numbers.append(previous_number)
         return f"{MEDIA_SERIES_NAME} {max(numbers or [1]) + 1}"
 
     def _series_asset_paths(self):
@@ -1152,6 +1159,7 @@ class MediaWorkflow:
             "from_url": old_url,
             "to_url": self.gemini,
             "chat_title": title,
+            "series_number": int(re.search(r"(\d+)$", title).group(1)),
             "mode": "Task",
             "reason": reason[:1000],
             "attached_assets": attached,
