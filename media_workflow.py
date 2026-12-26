@@ -2562,6 +2562,17 @@ class MediaWorkflow:
                         body = upload_page.locator("body").inner_text(timeout=1500) or ""
                     except Exception:
                         body = ""
+                    # The channel dashboard remains mounted behind the upload
+                    # dialog and can contain unrelated progress/"remaining"
+                    # text.  Use the dialog's own text for ingest readiness so
+                    # a completed private draft is not held by hidden rows.
+                    dialog_body = body
+                    try:
+                        upload_dialog = upload_page.locator("ytcp-uploads-dialog").last
+                        if upload_dialog.count() and upload_dialog.is_visible():
+                            dialog_body = upload_dialog.inner_text(timeout=1500) or body
+                    except Exception:
+                        pass
                     if re.search(r"upload interrupted|resume upload", body, re.I):
                         # A real upload editor can briefly retain a stale
                         # dashboard fragment while Polymer repaints.  Treat it
@@ -2619,7 +2630,7 @@ class MediaWorkflow:
                         re.search(r"uploading|upload in progress|remaining|\b\d+\s*%", body, re.I)
                     ) or progress
                     editor_ready = self._studio_editor_ready(
-                        body, title_ready, transfer_active, progress
+                        dialog_body, title_ready, transfer_active, progress
                     )
                     if title_ready and (complete or editor_ready or (not uploading and not progress)):
                         quiet += 1
