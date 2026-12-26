@@ -1157,7 +1157,7 @@ class MediaWorkflow:
             time.sleep(0.25)
         self.gemini = page.url if page.url.startswith("https://gemini.google.com/app") else GEMINI_HOME
         self.manifest["gemini_url"] = self.gemini
-        self.manifest["workspace_rollover"] = {
+        rollover = {
             "at": datetime.now().isoformat(timespec="seconds"),
             "from_url": old_url,
             "to_url": self.gemini,
@@ -1173,6 +1173,12 @@ class MediaWorkflow:
                 ) if not any(Path(path).name == name for path in attached)
             ],
         }
+        history = self.manifest.setdefault("workspace_rollovers", [])
+        if not isinstance(history, list):
+            history = []
+            self.manifest["workspace_rollovers"] = history
+        history.append(rollover)
+        self.manifest["workspace_rollover"] = rollover
         self.manifest["pending"] = {
             "prompt": prompt,
             "before": before,
