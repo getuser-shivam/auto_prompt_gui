@@ -57,6 +57,17 @@ def infer_media_step(prompt):
         r"\b(?:frames?|shaky|misalign|jitter|effect|transition|quality)\b", text
     ):
         return "prompt"
+    # A visual-production checklist is a written planning artifact, even when
+    # it contains phrases such as "generate" and "image-generation prompt".
+    # Do not wait for a downloadable image that Gemini will never attach.
+    if (
+        re.search(r"\b(?:visual production|shot list|storyboard|checkpoint)s?\b", text)
+        and re.search(
+            r"\b(?:checkpoint|timestamp|narration|visual objective|camera angle|list|plan|outline)\b",
+            text,
+        )
+    ):
+        return "prompt"
     patterns = (
         # Keep script/planning steps ahead of a later phrase such as "do not
         # produce the final video".  The bounded gap handles natural wording

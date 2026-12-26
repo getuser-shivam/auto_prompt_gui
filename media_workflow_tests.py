@@ -32,6 +32,15 @@ class LocalMediaWorkflow(MediaWorkflow):
 
 
 class MediaTests(unittest.TestCase):
+    def test_visual_checkpoint_plan_is_text_not_image(self):
+        prompt = (
+            "Step 18: Generate 20 chronological visual production checkpoints – "
+            "for each checkpoint list the exact narration segment with start/end "
+            "timestamps, visual objective, cinematic image-generation prompt, "
+            "camera angle, lighting, and composition."
+        )
+        self.assertEqual(infer_media_step(prompt), "prompt")
+
     def test_wait_refreshes_gemini_state_without_resubmitting(self):
         class Composer:
             def __init__(self):
