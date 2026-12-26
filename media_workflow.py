@@ -2183,7 +2183,9 @@ class MediaWorkflow:
                     # contain ``progress`` as an active transfer. Studio's
                     # completed video player and timeline use that word too.
                     progress = self._visible(upload_page.locator(
-                        '[role="progressbar"], #upload-progress'
+                        '#upload-progress, '
+                        '[id*="upload" i][role="progressbar"], '
+                        '[aria-label*="upload" i][role="progressbar"]'
                     )) is not None
                     title_ready = self._visible(upload_page.locator("#title-textarea #textbox")) is not None
                     # Once Studio mounts the Details title field, the native
