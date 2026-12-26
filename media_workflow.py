@@ -2618,6 +2618,23 @@ class MediaWorkflow:
                         '[aria-label*="upload" i][role="progressbar"]'
                     )) is not None
                     title_ready = self._visible(upload_page.locator("#title-textarea #textbox")) is not None
+                    # The upload dialog can be fully usable while Studio's
+                    # dashboard (mounted behind it) still contains stale
+                    # transfer/progress text.  Check the controls and badges
+                    # that are actually visible in the editor before allowing
+                    # metadata entry.  This is deliberately independent of
+                    # the dashboard body and of Polymer's progress elements.
+                    editor_controls_ready = (
+                        self._visible_text(upload_page.locator("#title-textarea #textbox")) is not None
+                        and self._visible_text(upload_page.locator("#description-textarea #textbox")) is not None
+                        and self._visible_text(upload_page.get_by_text(
+                            re.compile(r"^Saved as private$|^Saved as draft$|^Saved as public$|^Saved as unlisted$", re.I)
+                        )) is not None
+                        and self._visible_text(upload_page.get_by_text(
+                            re.compile(r"^Upload complete$|^Finished processing$|^Checks complete(?:\.|$)", re.I)
+                        )) is not None
+                        and self._visible_text(upload_page.get_by_role("button", name="Next", exact=True)) is not None
+                    )
                     # Once Studio mounts the Details title field, the native
                     # MP4 has already been accepted by the upload editor.  It
                     # may continue showing "processing up to HD" and a video
@@ -2629,10 +2646,12 @@ class MediaWorkflow:
                     transfer_active = bool(
                         re.search(r"uploading|upload in progress|remaining|\b\d+\s*%", body, re.I)
                     ) or progress
-                    editor_ready = self._studio_editor_ready(
+                    editor_ready = editor_controls_ready or self._studio_editor_ready(
                         dialog_body, title_ready, transfer_active, progress
                     )
-                    if title_ready and (complete or editor_ready or (not uploading and not progress)):
+                    if (title_ready or editor_controls_ready) and (
+                        complete or editor_ready or (not uploading and not progress)
+                    ):
                         quiet += 1
                         if quiet >= 4:
                             upload_stage("upload_ready", "Studio finished ingesting the video; metadata entry is now safe.")
