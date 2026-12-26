@@ -139,6 +139,56 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(MediaWorkflow._quota_applies("image"))
         self.assertTrue(MediaWorkflow._quota_applies("video"))
 
+    def test_workspace_full_notice_uses_only_newest_response(self):
+        class Response:
+            def __init__(self, text):
+                self.text = text
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+        class Locator:
+            def __init__(self, response):
+                self.response = response
+
+            def count(self):
+                return 1
+
+            @property
+            def last(self):
+                return self.response
+
+        class Page:
+            def __init__(self, text):
+                self.response = Response(text)
+
+            def locator(self, selector):
+                return Locator(self.response)
+
+        notice = MediaWorkflow._workspace_full_notice(Page(
+            "This chat thread's cloud workspace is still locked at full capacity (20 GB / 20 GB)."
+        ))
+        self.assertIn("20 GB / 20 GB", notice)
+        self.assertEqual(
+            MediaWorkflow._workspace_full_notice(Page("The export is complete and ready to download.")),
+            "",
+        )
+
+    def test_next_series_chat_title_increments_existing_series(self):
+        class Locator:
+            def evaluate_all(self, script):
+                return ["कालदृष्टि Documentary 1", "कालदृष्टि Documentary 4"]
+
+        class Page:
+            def locator(self, selector):
+                return Locator()
+
+            def title(self):
+                return "कालदृष्टि Documentary 4 - Google Gemini"
+
+        workflow = MediaWorkflow("series", gemini=GEMINI, youtube=YOUTUBE)
+        self.assertEqual(workflow._next_series_chat_title(Page()), "कालदृष्टि Documentary 5")
+
     def test_validation_and_serialization(self):
         self.assertEqual(media_url(GEMINI, "gemini"), GEMINI)
         self.assertEqual(channel_id(YOUTUBE), CHANNEL)

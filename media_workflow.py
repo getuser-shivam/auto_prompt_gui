@@ -23,6 +23,13 @@ MEDIA_EDITORS = ("gemini", "youtube_studio")
 MEDIA_BROWSERS = {"Edge": "msedge", "Chrome": "chrome"}
 MEDIA_PRIMARY_MODEL = "Neon"
 MEDIA_FALLBACK_MODEL = "Helium"
+MEDIA_SERIES_NAME = "कालदृष्टि Documentary"
+MEDIA_SERIES_RULES = (
+    "Continuing our कालदृष्टि documentary series. Please follow all my saved "
+    "production rules: channel intro at the beginning and end, a brief energetic "
+    "spoken warmup, rich music/SFX, channel outro at the end, no external links "
+    "in the description, and clean up old files after export."
+)
 # Gemini can leave a long-running generation visually unchanged while its
 # backend completes.  Refresh the same chat every three minutes during a wait
 # so the runner re-reads the authoritative state without resending the prompt.
@@ -371,6 +378,7 @@ class MediaWorkflow:
         self._latest_package_dir = None
         self._last_refresh = {}
         self._active_gemini_model = ""
+        self._workspace_rollover_count = 0
 
     def begin(self, resume=False):
         pointer = self.output / "latest.json"
@@ -669,8 +677,20 @@ class MediaWorkflow:
         ``DOM.setFileInputFiles`` can safely pass the local path without
         copying hundreds of megabytes through Playwright's transport.
         """
+        MediaWorkflow._set_file_inputs(page, locator, [path])
+
+    @staticmethod
+    def _set_file_inputs(page, locator, paths):
+        """Set one or more local files, including large files via CDP.
+
+        The fresh Gemini Task workspace accepts the intro and outro as a
+        single multi-file selection.  Playwright's CDP transport rejects
+        files over 50 MB, so the fallback uses the browser's native
+        ``DOM.setFileInputFiles`` command without copying the media.
+        """
+        resolved = [str(Path(path).resolve()) for path in paths]
         try:
-            locator.set_input_files(str(path), timeout=60000)
+            locator.set_input_files(resolved, timeout=60000)
             return
         except Exception as exc:
             message = str(exc)
@@ -689,7 +709,7 @@ class MediaWorkflow:
             node_id = node.get("nodeId")
             if not node_id:
                 raise RuntimeError("Chrome DevTools could not resolve the upload file input.")
-            cdp.send("DOM.setFileInputFiles", {"files": [str(Path(path).resolve())], "nodeId": node_id})
+            cdp.send("DOM.setFileInputFiles", {"files": resolved, "nodeId": node_id})
             # Studio listens for the native change event.  CDP dispatches it
             # for normal file inputs; keep the marker until the event has
             # settled, then remove it from the live DOM.
@@ -942,6 +962,216 @@ class MediaWorkflow:
                     text = "Gemini reported a usage limit."
                 return text or "Gemini reported a usage limit."
         return ""
+
+    @staticmethod
+    def _workspace_full_notice(page):
+        """Return the newest Gemini response when its cloud workspace is full.
+
+        Do not scan the whole transcript: old storage-limit replies remain in
+        the conversation after a rollover and must not trigger another new
+        chat.  Only the newest response is authoritative.
+        """
+        try:
+            response = MediaWorkflow._response(page)
+        except Exception:
+            # Lightweight test doubles and transient DOM teardown can omit
+            # locator.count(); a missing response is simply not a rollover
+            # signal and should leave the normal send path intact.
+            return ""
+        if response is None:
+            return ""
+        try:
+            text = response.inner_text(timeout=2000).strip()
+        except Exception:
+            return ""
+        if not text:
+            return ""
+        patterns = (
+            r"\bcloud\s+workspace\b.{0,180}\b(?:full|capacity|locked)\b",
+            r"\b(?:workspace|cloud\s+storage|storage)\b.{0,180}\b(?:20\s*GB\s*/\s*20\s*GB|100\s*%|full\s+capacity|full)\b",
+            r"\b(?:open|start)\s+(?:a\s+)?new\s+chat\b.{0,180}\b(?:workspace|storage|render|export)\b",
+            r"\b(?:cannot|can\s*not|can't|unable\s+to)\b.{0,140}\b(?:render|export)\b.{0,140}\b(?:workspace|storage)\b",
+        )
+        if any(re.search(pattern, text, re.I | re.S) for pattern in patterns):
+            return text
+        return ""
+
+    def _next_series_chat_title(self, page):
+        """Choose the next deterministic कालदृष्टि task-chat title."""
+        try:
+            labels = page.locator("a[aria-label]").evaluate_all(
+                "els => els.map(e => e.getAttribute('aria-label') || e.innerText || '')"
+            )
+        except Exception:
+            labels = []
+        try:
+            labels.append(page.title())
+        except Exception:
+            pass
+        haystack = " ".join(str(value) for value in labels)
+        numbers = [
+            int(value)
+            for value in re.findall(rf"{re.escape(MEDIA_SERIES_NAME)}\s+(\d+)", haystack, re.I)
+        ]
+        # Existing installs used “Documentary Production N”; include those
+        # titles when calculating the next series number.
+        numbers.extend(int(value) for value in re.findall(r"Documentary\s+Production\s+(\d+)", haystack, re.I))
+        return f"{MEDIA_SERIES_NAME} {max(numbers or [1]) + 1}"
+
+    def _series_asset_paths(self):
+        """Find the optional channel intro/outro clips without user prompts."""
+        names = (
+            "Kaaldrishti_Channel_Intro_16x9.mp4",
+            "Kaaldrishti_Channel_Outro_16x9.mp4",
+        )
+        roots = [
+            self.output,
+            self.output.parent,
+            Path.home() / "Downloads",
+            Path.home() / "Videos",
+        ]
+        found = []
+        for name in names:
+            match = None
+            for root in roots:
+                try:
+                    direct = root / name
+                    if direct.is_file():
+                        match = direct
+                        break
+                    for candidate in root.rglob(name):
+                        if candidate.is_file():
+                            match = candidate
+                            break
+                    if match is not None:
+                        break
+                except OSError:
+                    continue
+            if match is not None:
+                found.append(match.resolve())
+        return found
+
+    def _rollover_workspace(self, worker, prompt, reason):
+        """Create a fresh Gemini Task chat and send the same step once.
+
+        Gemini ties the 20 GB render workspace to a conversation.  A fresh
+        Task chat is therefore the safe continuation boundary; the authored
+        workflow step is sent exactly once in the new chat, with the series
+        rules prepended and any locally available intro/outro clips attached.
+        """
+        if self._workspace_rollover_count >= 5:
+            raise RuntimeError("Gemini workspace rollover limit reached; review the new task chats.")
+        self._workspace_rollover_count += 1
+        page = self._page(worker, "gemini")
+        old_url = page.url
+        title = self._next_series_chat_title(page)
+        # Load Gemini's home route, then explicitly use its New chat control;
+        # navigating to /app alone can restore the last conversation in some
+        # builds instead of allocating a fresh conversation workspace.
+        page.goto(f"{GEMINI_HOME}?pli=1", wait_until="domcontentloaded", timeout=60000)
+        new_chat = None
+        for locator in (
+            page.get_by_role("link", name="New chat", exact=True),
+            page.get_by_role("button", name="New chat", exact=True),
+            page.get_by_text("New chat", exact=True),
+        ):
+            new_chat = self._visible_text(locator)
+            if new_chat is not None:
+                break
+        if new_chat is not None:
+            try:
+                new_chat.click(force=True, timeout=5000)
+            except Exception:
+                try:
+                    new_chat.evaluate("el => el.click()")
+                except Exception:
+                    pass
+            # Let the fresh composer/task picker replace the old conversation
+            # before selecting Task and attaching files.
+            time.sleep(0.75)
+        task = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and task is None:
+            task = self._visible(page.get_by_role("button", name="Task", exact=True))
+            if task is None:
+                time.sleep(0.25)
+        if task is None:
+            raise RuntimeError("Gemini new-chat Task option is unavailable; refusing to fall back to Chat.")
+        try:
+            task.click(force=True, timeout=5000)
+        except Exception:
+            task.evaluate("el => el.click()")
+        pressed = task.get_attribute("aria-pressed")
+        if pressed != "true":
+            raise RuntimeError("Gemini did not select the Task option in the new chat.")
+
+        assets = self._series_asset_paths()
+        attached = []
+        if assets:
+            video_input = self._visible(page.locator('input[type="file"][accept*="video" i]'))
+            if video_input is not None:
+                self._set_file_inputs(page, video_input, assets)
+                attached = [str(path) for path in assets]
+        rollover_prompt = (
+            f"{MEDIA_SERIES_RULES}\n\n"
+            f"Use this task-chat title: {title}. This is a fresh task workspace created "
+            "automatically because the previous chat's cloud workspace was full. "
+            "Stay in Task mode, not Chat mode. Preserve the current episode context, "
+            "do not add external links to the YouTube description, and continue the "
+            "normal production workflow at the exact step below.\n\n"
+            f"Current workflow instruction:\n{prompt}\n\n"
+            "Render native 1920x1080 Full HD output and keep the video, thumbnail, "
+            "title, description, and tags for the same episode."
+        )
+        composer = self._composer(page)
+        before = self._snapshot(page)
+        composer.fill(rollover_prompt)
+        self._ensure_active()
+        try:
+            composer.press("Enter")
+        except Exception:
+            send = self._visible(page.get_by_role("button", name=re.compile(r"^send( message| prompt)?$", re.I)))
+            if send is None:
+                raise RuntimeError("Gemini new Task chat has no Send control.")
+            try:
+                send.click(force=True, timeout=5000)
+            except Exception:
+                send.evaluate("el => el.click()")
+        # Gemini assigns the new /app/<id> route immediately after the first
+        # task prompt is accepted.  Keep /app as a valid fallback for builds
+        # that delay route assignment until the response begins.
+        route_deadline = time.monotonic() + 15
+        while time.monotonic() < route_deadline:
+            if re.search(r"/app/[a-z0-9]+", page.url, re.I):
+                break
+            time.sleep(0.25)
+        self.gemini = page.url if page.url.startswith("https://gemini.google.com/app") else GEMINI_HOME
+        self.manifest["gemini_url"] = self.gemini
+        self.manifest["workspace_rollover"] = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "from_url": old_url,
+            "to_url": self.gemini,
+            "chat_title": title,
+            "mode": "Task",
+            "reason": reason[:1000],
+            "attached_assets": attached,
+            "missing_assets": [
+                name for name in (
+                    "Kaaldrishti_Channel_Intro_16x9.mp4",
+                    "Kaaldrishti_Channel_Outro_16x9.mp4",
+                ) if not any(Path(path).name == name for path in attached)
+            ],
+        }
+        self.manifest["pending"] = {
+            "prompt": prompt,
+            "before": before,
+            "url": self.gemini,
+            "model": self._current_gemini_model(page) or self._active_gemini_model or MEDIA_FALLBACK_MODEL,
+            "workspace_rollover": True,
+        }
+        self._save()
+        self.status("workspace_rollover", f"Workspace full; continued in Task chat {title}.")
+        return before
 
     @staticmethod
     def _quota_applies(expected_kind):
@@ -1453,8 +1683,32 @@ class MediaWorkflow:
                     current_model = self._current_gemini_model(page)
                     return (self._snapshot(page), busy,
                             self._artifact_count(page, expected_kind) if expected_kind else 1,
-                            option, quota, raw_quota, current_model)
-                snapshot, busy, artifacts, elicitation, quota, raw_quota, current_model = self._call(read)
+                            option, quota, raw_quota, current_model,
+                            self._workspace_full_notice(page))
+                (snapshot, busy, artifacts, elicitation, quota, raw_quota,
+                 current_model, workspace_notice) = self._call(read)
+                if workspace_notice:
+                    # A full Gemini workspace is conversation-scoped.  Move
+                    # this exact authored step to a fresh Task chat instead
+                    # of retrying the same full conversation or falling back
+                    # to Chat.  _rollover_workspace writes the pending
+                    # manifest before returning, so a process restart can
+                    # resume the new chat without duplicating the prompt.
+                    self.status(
+                        "workspace_rollover",
+                        "Gemini workspace is full; opening the next numbered Task chat and continuing this step.",
+                    )
+                    before = self._call(
+                        lambda w: self._rollover_workspace(w, prompt, workspace_notice),
+                        timeout=90,
+                        service="gemini",
+                    )
+                    last = None
+                    stable_since = time.monotonic()
+                    quota_hold = False
+                    elicitation_resolved = False
+                    next_state_refresh = time.monotonic() + MEDIA_REFRESH_INTERVAL
+                    continue
                 # Gemini can leave the Stop response control mounted while it
                 # finalizes an attached file.  A real video artifact together
                 # with the provider's explicit completion text is already a
@@ -1687,9 +1941,25 @@ class MediaWorkflow:
             raise RuntimeError("Gemini response was cancelled or timed out. The prompt was not resent.")
 
         deadline = time.monotonic() + 3600
-        before, elicitation_handled, existing_generation = self._call(
-            lambda w: submit(w, allow_elicitation=True)
+        # Check the newest response before submitting into the current chat.
+        # Gemini's 20 GB workspace lock is conversation-scoped, so sending a
+        # retry there can never succeed.  Rollover submits the authored prompt
+        # exactly once in the new Task chat and returns its pre-send snapshot.
+        workspace_notice = self._call(
+            lambda w: self._workspace_full_notice(self._page(w, "gemini"))
         )
+        if workspace_notice:
+            before = self._call(
+                lambda w: self._rollover_workspace(w, prompt, workspace_notice),
+                timeout=90,
+                service="gemini",
+            )
+            elicitation_handled = False
+            existing_generation = False
+        else:
+            before, elicitation_handled, existing_generation = self._call(
+                lambda w: submit(w, allow_elicitation=True)
+            )
         while existing_generation and not self.cancel.is_set():
             self.status("waiting", "Gemini is already generating; waiting for that response before sending this step.")
             # Consume the active response without treating it as this authored
