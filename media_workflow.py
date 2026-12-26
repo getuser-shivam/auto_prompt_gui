@@ -1111,6 +1111,9 @@ class MediaWorkflow:
         pressed = task.get_attribute("aria-pressed")
         if pressed != "true":
             raise RuntimeError("Gemini did not select the Task option in the new chat.")
+        # Apply the same automatic Neon-first policy used for ordinary steps;
+        # the runner's editor/model dropdown is never consulted.
+        self._select_model(page)
 
         assets = self._series_asset_paths()
         attached = []
