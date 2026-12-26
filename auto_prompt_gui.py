@@ -292,6 +292,15 @@ class AutoPromptGUI:
         # Close handler
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
+        # A running workflow is persisted as an interrupted checkpoint when
+        # the application closes.  Reconnect the selected workflow after the
+        # UI has loaded so a restart resumes the exact saved step instead of
+        # leaving the user at a static "Resume" button with no worker thread.
+        # Explicitly stopped workflows remain manual: only crash/close
+        # checkpoints are resumed automatically.
+        self._startup_resume_scheduled = True
+        self.root.after(1200, self._resume_checkpoint_on_startup)
+
     # ═══════════════════════════════════════════════════
     # STYLES
     # ═══════════════════════════════════════════════════
@@ -1310,6 +1319,37 @@ class AutoPromptGUI:
             self._overlay = self._overlays.get(name)
             self._update_ui_state()
             self._save_settings()
+
+    def _resume_checkpoint_on_startup(self):
+        """Resume a crash/close checkpoint after the GUI is fully initialized."""
+        if not getattr(self, "_startup_resume_scheduled", False):
+            return
+        self._startup_resume_scheduled = False
+        workflow = self._active_workflow
+        if workflow is None:
+            return
+        try:
+            engine = self._get_engine(workflow.name)
+            record = engine._read_checkpoints().get(workflow.name)
+            status = str(record.get("status") or "").casefold() if isinstance(record, dict) else ""
+            if status not in {"running", "interrupted"} or engine.resume_step_index is None:
+                return
+            editor_key = self._get_selected_editor_key()
+            if editor_key in MEDIA_EDITORS and not self._media_checkpoint_matches_step(
+                workflow, workflow.name, engine.resume_step_index
+            ):
+                self._log(
+                    "Saved media checkpoint does not match the current manifest; automatic resume was withheld.",
+                    "warning",
+                )
+                return
+            self._log(
+                f"↻ Automatically resuming {workflow.name} at Step {engine.resume_step_index + 1} after application restart.",
+                "warning",
+            )
+            self._start_selected_workflow()
+        except Exception as exc:
+            self._log(f"Automatic checkpoint resume could not start: {exc}", "error")
 
     def _capture_workflow_target(self, wf_name: str):
         if not wf_name:
