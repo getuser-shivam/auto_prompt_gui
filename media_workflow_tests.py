@@ -189,6 +189,23 @@ class MediaTests(unittest.TestCase):
         workflow = MediaWorkflow("series", gemini=GEMINI, youtube=YOUTUBE)
         self.assertEqual(workflow._next_series_chat_title(Page()), "कालदृष्टि Documentary 5")
 
+    def test_resume_adopts_persisted_rollover_chat_url(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            run = root / "20261226-000000-test"
+            run.mkdir()
+            saved = "https://gemini.google.com/app/fresh123?pli=1"
+            old = "https://gemini.google.com/app/old123?pli=1"
+            (run / "manifest.json").write_text(json.dumps({
+                "gemini_url": saved,
+                "youtube_url": YOUTUBE,
+                "workspace_rollover": {"from_url": old, "to_url": saved},
+            }), encoding="utf-8")
+            (root / "latest.json").write_text(json.dumps({"run": run.name}), encoding="utf-8")
+            workflow = MediaWorkflow("resume-rollover", gemini=old, youtube=YOUTUBE, output=root)
+            workflow.begin(resume=True)
+            self.assertEqual(workflow.gemini, saved)
+
     def test_validation_and_serialization(self):
         self.assertEqual(media_url(GEMINI, "gemini"), GEMINI)
         self.assertEqual(channel_id(YOUTUBE), CHANNEL)

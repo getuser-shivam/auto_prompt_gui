@@ -1435,8 +1435,28 @@ class AutoPromptGUI:
             browser=self._media_browser_var.get(),
             audience="not made for kids",
             visibility="public",
+            target_changed=lambda url, name=wf_name: self._media_target_changed(name, url),
         )
         return media
+
+    def _media_target_changed(self, wf_name, url):
+        """Persist a Gemini rollover URL as the workflow's active target."""
+        def apply():
+            target = self._workflow_target_settings.setdefault(wf_name, {})
+            target["browser_url"] = url
+            if self._active_workflow and self._active_workflow.name == wf_name:
+                self._studio_url_var.set(url)
+            self._save_settings()
+            self._log(f"[{wf_name}] Gemini chat target updated to {url}", "info")
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            # The callback can fire during shutdown; the manifest remains the
+            # authoritative resume target even if Tk is already closing.
+            try:
+                apply()
+            except Exception:
+                pass
 
     def _open_media(self, service):
         if not self._active_workflow:

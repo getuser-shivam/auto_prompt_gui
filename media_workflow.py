@@ -358,7 +358,7 @@ class MediaWorkflow:
 
     def __init__(self, session_id, gemini=GEMINI_HOME, youtube=YOUTUBE_HOME,
                  output=None, model="", audience="", status=None, cancel=None,
-                 browser="Chrome", visibility="public"):
+                 browser="Chrome", visibility="public", target_changed=None):
         self.session_id = session_id
         self.gemini = media_url(gemini, "gemini")
         self.youtube = media_url(youtube, "youtube")
@@ -372,6 +372,7 @@ class MediaWorkflow:
             raise ValueError("Select Edge or Chrome for the media browser.")
         self.browser = browser
         self.status = status or (lambda *_: None)
+        self.target_changed = target_changed
         self.cancel = cancel or threading.Event()
         self.run_dir = None
         self.manifest = {}
@@ -392,6 +393,17 @@ class MediaWorkflow:
             self.manifest = json.loads((self.run_dir / "manifest.json").read_text(encoding="utf-8"))
             saved_gemini = self.manifest.get("gemini_url", "")
             saved_youtube = self.manifest.get("youtube_url", "")
+            rollover = self.manifest.get("workspace_rollover") or {}
+            # A workspace rollover deliberately changes the Gemini chat URL.
+            # On restart the GUI may still contain the previous chat, so adopt
+            # the persisted destination instead of rejecting a resumable run.
+            if (
+                saved_gemini
+                and rollover.get("to_url") == saved_gemini
+            ):
+                self.gemini = saved_gemini
+            elif saved_gemini and urlsplit(self.gemini).path.rstrip("/") == "/app" and urlsplit(saved_gemini).path.rstrip("/") != "/app":
+                self.gemini = saved_gemini
             if not self._same_media_url(saved_gemini, self.gemini, "gemini") or not self._same_media_url(
                 saved_youtube, self.youtube, "youtube"
             ):
@@ -1025,6 +1037,66 @@ class MediaWorkflow:
             numbers.append(previous_number)
         return f"{MEDIA_SERIES_NAME} {max(numbers or [1]) + 1}"
 
+    def _rename_and_pin_chat(self, page, title):
+        """Rename the active Gemini conversation and pin it in the sidebar.
+
+        The title is conversation metadata, not prompt content.  Gemini's
+        current UI exposes these actions under the active conversation menu;
+        use the visible controls and verify the resulting sidebar label.
+        """
+        menu_button = self._visible(
+            page.get_by_role("button", name="Open menu for conversation actions.", exact=True)
+        )
+        if menu_button is None:
+            raise RuntimeError("Gemini did not expose the active conversation menu for rename/pin.")
+
+        def open_menu():
+            try:
+                menu_button.click(force=True, timeout=5000)
+            except Exception:
+                menu_button.evaluate("el => el.click()")
+
+        open_menu()
+        pin = self._visible_text(page.get_by_role("menuitem", name="Pin", exact=True))
+        if pin is not None:
+            try:
+                pin.click(force=True, timeout=5000)
+            except Exception:
+                pin.evaluate("el => el.click()")
+            time.sleep(0.25)
+        open_menu()
+        rename = self._visible_text(page.get_by_role("menuitem", name="Rename", exact=True))
+        if rename is None:
+            raise RuntimeError("Gemini did not expose the Rename conversation action.")
+        try:
+            rename.click(force=True, timeout=5000)
+        except Exception:
+            rename.evaluate("el => el.click()")
+        title_input = self._visible(page.locator('input[aria-label="Rename this chat"]'))
+        if title_input is None:
+            raise RuntimeError("Gemini's Rename dialog did not expose its title field.")
+        title_input.fill(title)
+        confirm = self._visible_text(
+            page.get_by_role("dialog").get_by_role("button", name="Rename", exact=True)
+        )
+        if confirm is None:
+            raise RuntimeError("Gemini's Rename dialog did not expose its confirmation button.")
+        try:
+            confirm.click(force=True, timeout=5000)
+        except Exception:
+            confirm.evaluate("el => el.click()")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            labels = page.locator('gem-nav-list-item[data-test-id="conversation"] a[aria-label]').evaluate_all(
+                "els => els.map(e => e.getAttribute('aria-label') || '')"
+            )
+            if title in labels:
+                self.manifest["gemini_chat_title"] = title
+                self.manifest["gemini_chat_pinned"] = True
+                return True
+            time.sleep(0.25)
+        raise RuntimeError(f"Gemini chat was not renamed to {title!r}.")
+
     def _series_asset_paths(self):
         """Find the optional channel intro/outro clips without user prompts."""
         names = (
@@ -1035,12 +1107,30 @@ class MediaWorkflow:
             self.output,
             self.output.parent,
             Path.home() / "Downloads",
+            Path.home() / "Downloads" / "Gemini",
             Path.home() / "Videos",
+            Path.home() / "Desktop",
+            Path.home() / "Documents",
+            Path.home() / "AppData" / "Local" / "Temp",
         ]
         found = []
+        remembered = []
+        for rollover in self.manifest.get("workspace_rollovers", []):
+            if isinstance(rollover, dict):
+                remembered.extend(rollover.get("attached_assets") or [])
         for name in names:
             match = None
+            for value in remembered:
+                try:
+                    candidate = Path(value)
+                    if candidate.name.casefold() == name.casefold() and candidate.is_file():
+                        match = candidate
+                        break
+                except (OSError, TypeError, ValueError):
+                    continue
             for root in roots:
+                if match is not None:
+                    break
                 try:
                     direct = root / name
                     if direct.is_file():
@@ -1124,8 +1214,8 @@ class MediaWorkflow:
                 attached = [str(path) for path in assets]
         rollover_prompt = (
             f"{MEDIA_SERIES_RULES}\n\n"
-            f"Use this task-chat title: {title}. This is a fresh task workspace created "
-            "automatically because the previous chat's cloud workspace was full. "
+            "This is a fresh Task workspace created automatically because the previous "
+            "chat's cloud workspace was full. "
             "Stay in Task mode, not Chat mode. Preserve the current episode context, "
             "do not add external links to the YouTube description, and continue the "
             "normal production workflow at the exact step below.\n\n"
@@ -1156,7 +1246,17 @@ class MediaWorkflow:
                 break
             time.sleep(0.25)
         self.gemini = page.url if page.url.startswith("https://gemini.google.com/app") else GEMINI_HOME
+        # Persist the destination before any optional UI metadata operation.
+        # If Gemini's rename menu is temporarily unavailable, a restart can
+        # still resume against the newly-created chat instead of the old one.
         self.manifest["gemini_url"] = self.gemini
+        self._save()
+        self._rename_and_pin_chat(page, title)
+        if callable(self.target_changed):
+            try:
+                self.target_changed(self.gemini)
+            except Exception as exc:
+                self.status("workspace_rollover", f"New Gemini URL saved in the run manifest; GUI settings update deferred: {exc}")
         rollover = {
             "at": datetime.now().isoformat(timespec="seconds"),
             "from_url": old_url,

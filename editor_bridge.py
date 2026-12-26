@@ -275,12 +275,13 @@ class EditorBridge:
                 self._antigravity_last_submitted_prompt = None
 
     def configure_media(self, *, gemini, youtube, output, model, audience,
-                        browser="Chrome", visibility="public"):
+                        browser="Chrome", visibility="public", target_changed=None):
         from media_workflow import MediaWorkflow
         self._media_workflow = MediaWorkflow(
             self.browser_session_id, gemini=gemini, youtube=youtube, output=output,
             model=model, audience=audience, browser=browser, visibility=visibility,
             status=self._emit_status, cancel=self._cancel_wait,
+            target_changed=target_changed,
         )
         return self._media_workflow
 
