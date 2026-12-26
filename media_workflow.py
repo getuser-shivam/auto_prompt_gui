@@ -2186,7 +2186,19 @@ class MediaWorkflow:
                         '[role="progressbar"], #upload-progress'
                     )) is not None
                     title_ready = self._visible(upload_page.locator("#title-textarea #textbox")) is not None
-                    if title_ready and (complete or (not uploading and not progress)):
+                    # Once Studio mounts the Details title field, the native
+                    # MP4 has already been accepted by the upload editor.  It
+                    # may continue showing "processing up to HD" and a video
+                    # timeline/progress element while server-side renditions
+                    # are prepared; those are not an active file transfer and
+                    # must not hold the workflow for the full timeout.  Only
+                    # explicit transfer markers (uploading/remaining/% or an
+                    # upload-progress element) keep the wait open.
+                    transfer_active = bool(
+                        re.search(r"uploading|upload in progress|remaining|\b\d+\s*%", body, re.I)
+                    ) or progress
+                    editor_ready = title_ready and not transfer_active
+                    if title_ready and (complete or editor_ready or (not uploading and not progress)):
                         quiet += 1
                         if quiet >= 4:
                             upload_stage("upload_ready", "Studio finished ingesting the video; metadata entry is now safe.")
