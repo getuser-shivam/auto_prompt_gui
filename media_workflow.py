@@ -1700,6 +1700,14 @@ class MediaWorkflow:
             raise ValueError("Enter a Gemini prompt for this step.")
         def submit(w, allow_elicitation=True, preserve_model=False):
             page = self._page(w, "gemini")
+            # A completed YouTube upload can leave Studio's modal as the
+            # foreground tab. Repeat-workflow may still start the next Gemini
+            # step in the background, which looks like a frozen upload. Always
+            # foreground Gemini before reading or submitting its next prompt.
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             pending = self.manifest.get("pending")
             if pending:
                 same_chat = self._same_gemini_chat(pending.get("url", ""), page.url)
@@ -3359,6 +3367,32 @@ class MediaWorkflow:
         except Exception as exc:
             upload_failed(exc)
             raise
+        # The publish confirmation may be detected from the channel row while
+        # Studio's upload dialog is still mounted over that row. Show the
+        # canonical edit page after a confirmed save so a non-repeating run
+        # does not appear to remain on the old Details/Visibility screen. A
+        # repeating run will immediately foreground Gemini when its next step
+        # is submitted (see _send above).
+        if isinstance(url, str) and re.search(r"/video/[\w-]+/edit(?:$|[?#])", url):
+            def show_saved_video(w):
+                page = self._page(w, "youtube")
+                if page.url != url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+                return page.url
+            try:
+                self._call(show_saved_video, timeout=90, service="youtube")
+            except Exception as exc:
+                # The save itself is already confirmed. Keep the successful
+                # manifest result even if Studio declines a cosmetic
+                # navigation while HD processing is repainting.
+                self.status(
+                    "upload_view",
+                    f"Upload saved; could not open the published video page automatically: {exc}",
+                )
         self.manifest["upload_saved"] = True
         self.manifest.pop("upload_error", None)
         self.manifest.pop("thumbnail_verification_required", None)
