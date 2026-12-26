@@ -1674,6 +1674,27 @@ class MediaWorkflow:
         except Exception:
             return False
 
+    @staticmethod
+    def _studio_editor_ready(body, title_ready, transfer_active, progress):
+        """Recognize a saved Studio draft as editable after ingest.
+
+        Studio keeps a draft marked ``Saved as private`` while HD processing
+        continues.  That state already has the Details editor mounted and is
+        safe for metadata entry; treating every processing/progress element as
+        an active file transfer left the draft stuck indefinitely.
+        """
+        if not title_ready:
+            return False
+        saved_draft = bool(re.search(
+            r"\bsaved\s+as\s+(?:private|draft|public|unlisted)\b", body or "", re.I
+        ))
+        active_transfer = bool(re.search(
+            r"\bupload(?:ing|\s+in\s+progress)\b|\bremaining\b|\b\d+\s*%", body or "", re.I
+        ))
+        if saved_draft and not active_transfer:
+            return True
+        return not transfer_active and not progress
+
     def _send(self, prompt, expected=None):
         if not prompt.strip():
             raise ValueError("Enter a Gemini prompt for this step.")
@@ -2597,7 +2618,9 @@ class MediaWorkflow:
                     transfer_active = bool(
                         re.search(r"uploading|upload in progress|remaining|\b\d+\s*%", body, re.I)
                     ) or progress
-                    editor_ready = title_ready and not transfer_active
+                    editor_ready = self._studio_editor_ready(
+                        body, title_ready, transfer_active, progress
+                    )
                     if title_ready and (complete or editor_ready or (not uploading and not progress)):
                         quiet += 1
                         if quiet >= 4:

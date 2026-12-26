@@ -32,6 +32,20 @@ class LocalMediaWorkflow(MediaWorkflow):
 
 
 class MediaTests(unittest.TestCase):
+    def test_saved_private_draft_is_ready_for_metadata(self):
+        self.assertTrue(MediaWorkflow._studio_editor_ready(
+            "Saved as private\nChecks complete. No issues found.",
+            title_ready=True,
+            transfer_active=True,
+            progress=True,
+        ))
+        self.assertFalse(MediaWorkflow._studio_editor_ready(
+            "Uploading 42%\nSaved as private",
+            title_ready=True,
+            transfer_active=True,
+            progress=True,
+        ))
+
     def test_visual_checkpoint_plan_is_text_not_image(self):
         prompt = (
             "Step 18: Generate 20 chronological visual production checkpoints – "
