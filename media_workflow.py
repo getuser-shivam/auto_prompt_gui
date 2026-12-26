@@ -2906,6 +2906,10 @@ class MediaWorkflow:
         self.manifest.pop("thumbnail_verification_required", None)
         self.manifest["studio_page"] = url
         self.manifest["upload_visibility"] = self.visibility
+        # Keep an explicit audit flag: the thumbnail has been accepted by
+        # Studio even though the local source is removed immediately after a
+        # confirmed save to reclaim disk space.
+        self.manifest["thumbnail_uploaded"] = bool(self.manifest.get("thumbnail"))
         self._save()
         self._cleanup_uploaded_media()
         return (
@@ -2967,6 +2971,11 @@ class MediaWorkflow:
             "removed": removed,
             "errors": errors,
         }
+        if self.manifest.get("thumbnail_uploaded"):
+            thumbnail_path = self.manifest.get("thumbnail")
+            self.manifest["thumbnail_local_deleted"] = bool(
+                thumbnail_path and not Path(thumbnail_path).exists()
+            )
         if free_bytes is not None:
             self.manifest["local_cleanup"]["free_bytes_after"] = free_bytes
         self._save()
