@@ -2630,9 +2630,16 @@ class MediaWorkflow:
                         and self._visible_text(upload_page.get_by_text(
                             re.compile(r"^Saved as private$|^Saved as draft$|^Saved as public$|^Saved as unlisted$", re.I)
                         )) is not None
-                        and self._visible_text(upload_page.get_by_text(
-                            re.compile(r"^Upload complete$|^Finished processing$|^Checks complete(?:\.|$)", re.I)
-                        )) is not None
+                        and (
+                            self._visible_text(upload_page.locator(
+                                '[aria-label="Upload complete"], '
+                                '[aria-label="Finished processing"], '
+                                '[aria-label*="Checks complete" i]'
+                            )) is not None
+                            or self._visible_text(upload_page.get_by_text(
+                                re.compile(r"^Upload complete$|^Finished processing$|^Checks complete(?:\.|$)", re.I)
+                            )) is not None
+                        )
                         and self._visible_text(upload_page.get_by_role("button", name="Next", exact=True)) is not None
                     )
                     # Once Studio mounts the Details title field, the native
