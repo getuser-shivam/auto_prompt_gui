@@ -755,7 +755,7 @@ class MediaWorkflow:
         return None
 
     @staticmethod
-    def _artifact_response(page, kind, allow_unlabelled_thumbnail=False):
+    def _artifact_response(page, kind, allow_unlabelled_thumbnail=False, thumbnail_title=""):
         """Return the newest Gemini response that actually owns an artifact.
 
         A long export can finish in a response node older than the last text
@@ -786,7 +786,14 @@ class MediaWorkflow:
                             MediaWorkflow._usable_image(item)
                             for item in candidate.locator("img").all()
                         )
-                        if has_image and re.search(
+                        title_tokens = [
+                            token.casefold()
+                            for token in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", thumbnail_title or "")
+                        ]
+                        title_matches = not title_tokens or any(
+                            token in (text or "").casefold() for token in title_tokens
+                        )
+                        if has_image and title_matches and re.search(
                             r"\b(?:youtube\s+)?thumbnail\b|thumbnail\s+(?:image|resolution|card)",
                             text or "",
                             re.I,
@@ -1570,11 +1577,12 @@ class MediaWorkflow:
             "count": count,
         }
 
-    def _artifact_count(self, page, kind, allow_unlabelled_thumbnail=False):
+    def _artifact_count(self, page, kind, allow_unlabelled_thumbnail=False, thumbnail_title=""):
         response = self._artifact_response(
             page,
             kind,
             allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+            thumbnail_title=thumbnail_title,
         )
         if response is None:
             return 0
@@ -2191,11 +2199,13 @@ class MediaWorkflow:
                     page,
                     kind,
                     allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+                    thumbnail_title=(self.manifest.get("metadata") or {}).get("title", ""),
                 )
                 if candidate is not None and self._artifact_count(
                     page,
                     kind,
                     allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+                    thumbnail_title=(self.manifest.get("metadata") or {}).get("title", ""),
                 ):
                     response = candidate
                     break
