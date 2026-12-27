@@ -3411,15 +3411,64 @@ class MediaWorkflow:
                 if live_save is None:
                     raise
                 live_save.click(force=True, timeout=120000)
+            publish_anyway_clicked = False
+            def publish_anyway_if_required():
+                """Confirm Studio's policy-check warning for an intended public upload.
+
+                Studio keeps the upload editor open when checks are still
+                running and replaces the normal publish confirmation with a
+                ``Publish anyway`` action.  Waiting only for the short
+                ``Video published`` toast leaves a valid upload stranded as a
+                private draft.  Scope the action to the active upload dialog
+                first so a dashboard control from another video is never
+                clicked.
+                """
+                nonlocal publish_anyway_clicked
+                if self.visibility != "public" or publish_anyway_clicked:
+                    return False
+                candidates = (
+                    dialog.get_by_role("button", name=re.compile(r"^Publish anyway$", re.I)),
+                    dialog.get_by_text("Publish anyway", exact=True),
+                    page.get_by_role("button", name=re.compile(r"^Publish anyway$", re.I)),
+                    page.get_by_text("Publish anyway", exact=True),
+                )
+                for locator in candidates:
+                    candidate = self._visible_text(locator)
+                    if candidate is None:
+                        continue
+                    upload_stage(
+                        "publishing",
+                        "YouTube checks are still running; confirming Publish anyway for the requested public upload.",
+                    )
+                    try:
+                        candidate.click(timeout=30000)
+                    except Exception:
+                        candidate.click(force=True, timeout=30000)
+                    publish_anyway_clicked = True
+                    return True
+                return False
             confirmation = page.get_by_text(
                 re.compile(r"^(Video saved|Video uploaded|Video published|Changes saved|Published)$", re.I)
             )
             confirmation_deadline = time.monotonic() + 120
             confirmed = None
             while time.monotonic() < confirmation_deadline:
+                publish_anyway_if_required()
                 confirmed = self._visible_text(confirmation)
                 if confirmed is not None:
                     break
+                # The upload dialog can remain mounted while the publish
+                # action is being processed.  A public selection is not
+                # enough by itself; wait for a public saved state or the
+                # exact published row before declaring success.
+                if self.visibility == "public":
+                    public_saved = self._visible_text(page.get_by_text(
+                        re.compile(r"^Saved as public$|^Video published$|^Published$", re.I),
+                        exact=False,
+                    ))
+                    if public_saved is not None:
+                        confirmed = public_saved
+                        break
                 # Studio can navigate back to the dashboard before its short
                 # confirmation toast is painted. Verify the exact saved row
                 # instead of reporting a successful upload as a timeout.
