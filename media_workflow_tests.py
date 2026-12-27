@@ -465,6 +465,58 @@ class MediaTests(unittest.TestCase):
             upload_mock.assert_not_called()
             self.assertNotIn("auto_step", workflow.manifest)
 
+    def test_finish_video_prefers_named_gemini_thumbnail_over_video_poster(self):
+        """A poster frame must never silently replace the generated title card."""
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("thumbnail-order", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            workflow.manifest = {
+                "video": str(workflow.run_dir / "video.mp4"),
+                "metadata": {"title": "Heisenberg", "description": "desc", "tags": ["physics"]},
+            }
+            calls = []
+
+            def download(kind, *args, **kwargs):
+                calls.append((kind, kwargs.get("allow_unlabelled_thumbnail", False)))
+                workflow.manifest["thumbnail"] = str(workflow.run_dir / "thumbnail.jpg")
+
+            with mock.patch.object(workflow, "_download", side_effect=download), \
+                 mock.patch.object(workflow, "_upload", return_value="saved") as upload:
+                workflow._finish_video({})
+
+            self.assertEqual(calls, [("thumbnail", False)])
+            upload.assert_called_once()
+            self.assertEqual(workflow.manifest["thumbnail_source"], "gemini-existing")
+
+    def test_finish_video_requests_exact_thumbnail_when_named_artifact_is_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("thumbnail-request", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            workflow.manifest = {
+                "video": str(workflow.run_dir / "video.mp4"),
+                "metadata": {"title": "Heisenberg", "description": "desc", "tags": ["physics"]},
+            }
+            calls = []
+
+            def download(kind, *args, **kwargs):
+                calls.append((kind, kwargs.get("allow_unlabelled_thumbnail", False)))
+                if len(calls) == 1:
+                    raise RuntimeError("no named thumbnail")
+                workflow.manifest["thumbnail"] = str(workflow.run_dir / "thumbnail.jpg")
+
+            with mock.patch.object(workflow, "_download", side_effect=download), \
+                 mock.patch.object(workflow, "_send", return_value="image") as send, \
+                 mock.patch.object(workflow, "_upload", return_value="saved"):
+                workflow._finish_video({})
+
+            self.assertEqual(calls, [("thumbnail", False), ("thumbnail", True)])
+            prompt = send.call_args.args[0]
+            self.assertIn("definitive YouTube thumbnail", prompt)
+            self.assertIn("Do not return a video frame", prompt)
+            self.assertIn("Do not use a generic split-screen poster", prompt)
+
     def test_pending_classifier_correction_migrates_same_step(self):
         prompt = "Step 4: Apply cinematic motion to each static image – assign appropriate camera moves."
         with tempfile.TemporaryDirectory() as folder:

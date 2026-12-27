@@ -755,7 +755,7 @@ class MediaWorkflow:
         return None
 
     @staticmethod
-    def _artifact_response(page, kind):
+    def _artifact_response(page, kind, allow_unlabelled_thumbnail=False):
         """Return the newest Gemini response that actually owns an artifact.
 
         A long export can finish in a response node older than the last text
@@ -766,6 +766,38 @@ class MediaWorkflow:
         ``model-response`` wrapper.
         """
         selectors = ("model-response", ".model-response-text", ".response-container")
+        # A thumbnail is a named deliverable, not an arbitrary image in the
+        # conversation.  Gemini's final export response commonly contains a
+        # video plus two thumbnail resolutions, while older responses may
+        # contain storyboard plates or still frames.  Prefer the newest
+        # response whose own text identifies a thumbnail; otherwise the
+        # generic image search could silently select a video frame.
+        thumbnail_candidates = []
+        if kind == "thumbnail":
+            for selector in selectors:
+                try:
+                    matches = page.locator(selector).all()
+                except Exception:
+                    matches = []
+                for candidate in reversed(matches):
+                    try:
+                        text = candidate.inner_text(timeout=1000)
+                        has_image = any(
+                            MediaWorkflow._usable_image(item)
+                            for item in candidate.locator("img").all()
+                        )
+                        if has_image and re.search(
+                            r"\b(?:youtube\s+)?thumbnail\b|thumbnail\s+(?:image|resolution|card)",
+                            text or "",
+                            re.I,
+                        ):
+                            thumbnail_candidates.append(candidate)
+                    except Exception:
+                        continue
+            if thumbnail_candidates:
+                return thumbnail_candidates[0]
+            if not allow_unlabelled_thumbnail:
+                return None
         for selector in selectors:
             try:
                 matches = page.locator(selector).all()
@@ -1538,8 +1570,12 @@ class MediaWorkflow:
             "count": count,
         }
 
-    def _artifact_count(self, page, kind):
-        response = self._artifact_response(page, kind)
+    def _artifact_count(self, page, kind, allow_unlabelled_thumbnail=False):
+        response = self._artifact_response(
+            page,
+            kind,
+            allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+        )
         if response is None:
             return 0
         if kind == "video":
@@ -2142,7 +2178,7 @@ class MediaWorkflow:
         response, _ = wait_for_response(before, deadline, expected_kind=expected)
         return response
 
-    def _download(self, kind, index=-1):
+    def _download(self, kind, index=-1, allow_unlabelled_thumbnail=False):
         def save(w):
             page = self._page(w, "gemini")
             # Gemini can paint the final text before attaching the MP4 node.
@@ -2151,8 +2187,16 @@ class MediaWorkflow:
             response = None
             artifact_deadline = time.monotonic() + 45
             while response is None and time.monotonic() < artifact_deadline:
-                candidate = self._artifact_response(page, kind)
-                if candidate is not None and self._artifact_count(page, kind):
+                candidate = self._artifact_response(
+                    page,
+                    kind,
+                    allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+                )
+                if candidate is not None and self._artifact_count(
+                    page,
+                    kind,
+                    allow_unlabelled_thumbnail=allow_unlabelled_thumbnail,
+                ):
                     response = candidate
                     break
                 time.sleep(0.5)
@@ -2176,9 +2220,36 @@ class MediaWorkflow:
             if not candidates and direct_video is None:
                 raise RuntimeError(f"The latest Gemini response has no visible {kind}.")
             if candidates:
-                if not -len(candidates) <= index < len(candidates):
+                if kind == "thumbnail":
+                    # Prefer Gemini's native 1280x720 thumbnail when both
+                    # 1280x720 and 1600x900 variants are exposed.  They are
+                    # often visually identical, but selecting the named
+                    # YouTube resolution makes the artifact identity stable
+                    # and avoids accidentally choosing a poster frame.
+                    native = []
+                    for item in candidates:
+                        try:
+                            width = int(item.get_attribute("width") or 0)
+                            height = int(item.get_attribute("height") or 0)
+                            if not width or not height:
+                                dimensions = item.evaluate(
+                                    "el => [el.naturalWidth || 0, el.naturalHeight || 0]"
+                                )
+                                width, height = int(dimensions[0]), int(dimensions[1])
+                            if (width, height) == (1280, 720):
+                                native.append(item)
+                        except Exception:
+                            continue
+                    if native:
+                        selected = native[-1]
+                    elif not -len(candidates) <= index < len(candidates):
+                        raise RuntimeError(f"The requested {kind} is no longer visible.")
+                    else:
+                        selected = candidates[index]
+                elif not -len(candidates) <= index < len(candidates):
                     raise RuntimeError(f"The requested {kind} is no longer visible.")
-                selected = candidates[index]
+                else:
+                    selected = candidates[index]
                 if is_image_kind:
                     # Blob-backed image cards may not expose a stable browser
                     # download artifact.  Capture the rendered image element
@@ -2386,6 +2457,10 @@ class MediaWorkflow:
                 destination = self.run_dir / ("thumbnail-" + uuid.uuid4().hex[:6] + ".jpg")
             prepare_thumbnail(path, destination)
             path = destination
+            # This marker is deliberately separate from the path.  It lets a
+            # resumed run reject an old MP4 poster frame and request the
+            # explicit Gemini thumbnail instead of reusing a mismatched file.
+            self.manifest["thumbnail_source"] = "gemini"
         self.manifest[kind] = str(path)
         self._save()
         return str(path)
@@ -3647,28 +3722,47 @@ class MediaWorkflow:
             (self.run_dir / "description.txt").write_text(metadata["description"], encoding="utf-8")
             self._save()
         if not self.manifest.get("thumbnail"):
-            # Prefer a poster frame from the verified MP4.  This keeps the
-            # upload deterministic when Gemini's separate image quota is
-            # exhausted after the video render, and avoids asking for another
-            # provider response merely to obtain an optional thumbnail.
-            if self.manifest.get("video"):
-                destination = self.run_dir / "thumbnail.jpg"
-                try:
-                    extract_video_thumbnail(self.manifest["video"], destination)
-                    self.manifest["thumbnail"] = str(destination)
-                    self._save()
-                except Exception as exc:
-                    self.status("thumbnail", f"Video poster extraction failed; requesting a Gemini thumbnail: {exc}")
-            if not self.manifest.get("thumbnail"):
+            # Never substitute a frame from the MP4 for the requested
+            # thumbnail.  A video poster may look like a valid 16:9 image,
+            # but it is not the Gemini title card and can belong to a
+            # different scene.  First consume the explicitly labelled
+            # thumbnail already present in the Gemini response (the normal
+            # Step 26 case); only if that artifact is absent do we ask Gemini
+            # for one.  If both paths fail, leave the upload pending instead
+            # of publishing a mismatched image.
+            try:
+                self._download("thumbnail")
+                self.manifest["thumbnail_source"] = "gemini-existing"
+                self._save()
+            except Exception:
+                self.status(
+                    "thumbnail",
+                    "The named Gemini thumbnail was not available; requesting the exact title-card artifact."
+                )
                 if not state.get("thumbnail_ready"):
                     self._send(
-                        "Create a 16:9 YouTube thumbnail image for this video titled "
-                        + self.manifest["metadata"]["title"] + ". Return the finished image.",
+                        "Create exactly one definitive YouTube thumbnail for this finished episode. "
+                        "Use the title and subject already established in this chat. Return only the "
+                        "finished native 1280x720 (16:9) title-card image that will be uploaded: "
+                        "the कालदृष्टि channel badge, the Hindi episode title, the subject's portrait, "
+                        "and the short English subtitle. Do not return a video frame, storyboard plate, "
+                        "contact sheet, collage, or any alternate thumbnail. Do not use a generic "
+                        "split-screen poster. This exact image is the YouTube thumbnail.",
                         expected="image",
                     )
                     state["thumbnail_ready"] = True
                     self._save()
-                self._download("thumbnail")
+                try:
+                    self._download("thumbnail", allow_unlabelled_thumbnail=True)
+                except Exception as generated_exc:
+                    raise RuntimeError(
+                        "The exact Gemini thumbnail artifact could not be downloaded; refusing to "
+                        "upload a video poster or another mismatched image."
+                    ) from generated_exc
+            if not self.manifest.get("thumbnail"):
+                raise RuntimeError(
+                    "The exact Gemini thumbnail is missing; the upload remains pending until it is available."
+                )
         self._upload()
 
     def execute_auto(self, prompt, final=False, service="gemini"):
