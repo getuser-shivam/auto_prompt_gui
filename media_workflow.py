@@ -3081,6 +3081,59 @@ class MediaWorkflow:
                         return True
                 return False
 
+            def thumbnail_upload_pending():
+                """Return True while Studio is still transferring the image."""
+                pending = dialog.locator(
+                    '.ytcpThumbnailUploaderUploading, '
+                    '[aria-label*="uploading thumbnail" i], '
+                    '[aria-label*="thumbnail uploading" i]'
+                )
+                if self._visible(pending) is not None:
+                    return True
+                if self._visible_text(dialog.get_by_text(
+                    re.compile(r"^Uploading(?:…|\.\.\.)?$", re.I), exact=True
+                )) is not None:
+                    return True
+                # Polymer can put the status text in a shadow-root node that
+                # Playwright cannot address directly. The dialog's rendered
+                # text still contains a standalone ``Uploading…`` line.
+                try:
+                    body = dialog.inner_text(timeout=1500) or ""
+                except Exception:
+                    body = ""
+                return bool(re.search(r"(?m)^\s*Uploading(?:…|\.\.\.)?\s*$", body, re.I))
+
+            def wait_for_thumbnail_upload(timeout=120):
+                """Wait for Studio to finish, not merely accept, the image file."""
+                deadline = time.monotonic() + timeout
+                last_report = 0.0
+                while time.monotonic() < deadline:
+                    require_thumbnail_verification_if_blocked()
+                    fixture_file_accepted = False
+                    if getattr(self, "test_pages", None):
+                        try:
+                            fixture_file_accepted = bool(thumb and int(thumb.evaluate(
+                                "el => el.files ? el.files.length : 0"
+                            )))
+                        except Exception:
+                            fixture_file_accepted = False
+                    if not thumbnail_upload_pending() and (
+                        thumbnail_preview_present() or fixture_file_accepted
+                    ):
+                        return True
+                    now = time.monotonic()
+                    if now - last_report >= 15:
+                        upload_stage(
+                            "thumbnail_uploading",
+                            "Waiting for YouTube Studio to finish uploading the custom thumbnail before continuing.",
+                        )
+                        last_report = now
+                    time.sleep(0.5)
+                raise TimeoutError(
+                    "YouTube Studio kept the custom thumbnail in Uploading state; "
+                    "the workflow remains resumable and did not submit incomplete metadata."
+                )
+
             thumb = None
             thumbnail_deadline = time.monotonic() + 30
             while time.monotonic() < thumbnail_deadline and thumb is None:
@@ -3109,29 +3162,49 @@ class MediaWorkflow:
                     page.wait_for_timeout(500)
                     continue
             if thumb is None and thumbnail_preview_present():
-                upload_stage("thumbnail_verified", "Studio already has the thumbnail from an earlier upload attempt.")
+                wait_for_thumbnail_upload()
+                upload_stage(
+                    "thumbnail_verified",
+                    "Studio already has the completed thumbnail from an earlier upload attempt.",
+                )
             else:
                 if thumb is None:
                     raise RuntimeError("YouTube Studio did not expose the thumbnail file input.")
-                self._set_file_input(page, thumb, thumbnail)
-                require_thumbnail_verification_if_blocked()
-                thumbnail_deadline = time.monotonic() + 30
-                accepted_thumbnail = 0
-                while time.monotonic() < thumbnail_deadline:
+                completed = False
+                for attempt in range(2):
+                    self._set_file_input(page, thumb, thumbnail)
+                    require_thumbnail_verification_if_blocked()
+                    thumbnail_deadline = time.monotonic() + 30
+                    accepted_thumbnail = 0
+                    while time.monotonic() < thumbnail_deadline:
+                        try:
+                            accepted_thumbnail = int(thumb.evaluate(
+                                "el => el.files ? el.files.length : 0"
+                            ))
+                        except Exception:
+                            accepted_thumbnail = 0
+                        if accepted_thumbnail >= 1 or thumbnail_preview_present():
+                            break
+                        time.sleep(0.25)
+                    if accepted_thumbnail < 1 and not thumbnail_preview_present():
+                        raise RuntimeError(
+                            "YouTube Studio did not accept the thumbnail file; upload was not submitted."
+                        )
                     try:
-                        accepted_thumbnail = int(thumb.evaluate(
-                            "el => el.files ? el.files.length : 0"
-                        ))
-                    except Exception:
-                        accepted_thumbnail = 0
-                    if accepted_thumbnail >= 1 or thumbnail_preview_present():
+                        wait_for_thumbnail_upload()
+                        completed = True
                         break
-                    time.sleep(0.25)
-                if accepted_thumbnail < 1 and not thumbnail_preview_present():
-                    raise RuntimeError(
-                        "YouTube Studio did not accept the thumbnail file; upload was not submitted."
-                    )
-                upload_stage("thumbnail_verified", "Studio accepted and displayed the 16:9 thumbnail file.")
+                    except TimeoutError:
+                        if attempt == 0:
+                            upload_stage(
+                                "thumbnail_retry",
+                                "Studio did not finish the thumbnail transfer; retrying the same verified image once.",
+                            )
+                            continue
+                        raise
+                if not completed:
+                    raise TimeoutError("YouTube Studio did not finish the custom thumbnail upload.")
+                upload_stage("thumbnail_verified", "Studio finished and displayed the 16:9 custom thumbnail.")
             audience_text = "Yes, it's made for kids" if self.audience == "made for kids" else "No, it's not made for kids"
             radio = self._visible(dialog.get_by_text(audience_text, exact=False))
             if radio is None:
