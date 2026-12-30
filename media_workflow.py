@@ -569,6 +569,12 @@ class MediaWorkflow:
         return True
 
     def _session_key(self, service):
+        # Gemini is also used directly by this workflow's EditorBridge. Give
+        # both paths the same page owner so reconnecting media steps reuse the
+        # tab that the workflow already opened. YouTube remains a separate tab
+        # because it is a different service and must stay available for upload.
+        if service == "gemini":
+            return self.session_id
         return f"{self.session_id}:media:{service}"
 
     def _browser_session(self, service):

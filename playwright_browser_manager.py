@@ -820,11 +820,14 @@ foreach ($root in $roots) {
                     "Gemini Task chat URL for each concurrent workflow; no new tab was opened."
                 )
 
-            # Reuse an already-open managed page after the runner restarts.
-            # Creating a new tab on every reconnect left several copies of the
-            # same Gemini chat open; a prompt could be typed into one copy
-            # while completion was read from another.
-            if not matches(page) or page in assigned_by_other:
+            # A page already assigned to this workflow is the workflow's tab,
+            # even when its URL needs to change (for example, switching this
+            # workflow from AI Studio to Gemini). Reuse and navigate it instead
+            # of opening a second tab. Only search other tabs when this session
+            # has no usable assignment.
+            if page is not None and (page.is_closed() or page in assigned_by_other):
+                page = None
+            if page is None:
                 page = next(
                     (candidate for context in attached.contexts for candidate in context.pages
                      if matches(candidate) and candidate not in assigned_by_other),
