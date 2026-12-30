@@ -113,6 +113,10 @@ class PlaywrightWorker(threading.Thread):
         # worker lets connect_managed_url exclude a page already assigned to
         # another workflow, even when both workflows use the same service URL.
         self.media_page_conflicts = {}
+        # Page mappings survive failures and app restarts while the managed
+        # browser stays open.  A mapping without a recent browser operation is
+        # a stale reservation, not proof that another workflow still owns it.
+        self.media_session_heartbeats = {}
         self._connected = False
         self.browser_port = None
 
@@ -241,6 +245,7 @@ class PlaywrightBrowserManager:
         session_id = self._session_id()
 
         def _in_session(worker: PlaywrightWorker):
+            worker.media_session_heartbeats[session_id] = time.monotonic()
             previous_page = worker.active_page
             previous_session = worker.active_session_id
             worker.active_session_id = session_id
@@ -257,6 +262,7 @@ class PlaywrightBrowserManager:
                 result = fn(worker)
                 if worker.active_page is not None:
                     worker.pages[session_id] = worker.active_page
+                worker.media_session_heartbeats[session_id] = time.monotonic()
                 return result
             finally:
                 worker.active_page = previous_page
@@ -758,9 +764,17 @@ foreach ($root in $roots) {
 
             session_id = self._session_id()
             page = w.pages.get(session_id)
+            # ``pages`` is retained for resumable runs, so it is not by itself
+            # an activity registry.  Ignore reservations that have not made a
+            # browser call recently; otherwise a completed/failed workflow
+            # forces every later run to open a second copy of the same chat.
+            active_after = time.monotonic() - 180.0
             assigned_by_other = {
                 item for sid, item in w.pages.items()
-                if sid != session_id and item is not None and not item.is_closed()
+                if sid != session_id
+                and item is not None
+                and not item.is_closed()
+                and w.media_session_heartbeats.get(sid, 0.0) >= active_after
             }
             target_parts = urlsplit(target)
             def matches(candidate):
@@ -807,7 +821,10 @@ foreach ($root in $roots) {
             w.media_page_conflicts[session_id] = any(
                 candidate not in (None, page) and matches(candidate)
                 for sid, candidate in w.pages.items()
-                if sid != session_id and candidate is not None and not candidate.is_closed()
+                if sid != session_id
+                and candidate is not None
+                and not candidate.is_closed()
+                and w.media_session_heartbeats.get(sid, 0.0) >= active_after
             )
             w.active_page = page
             w.pages[session_id] = page
