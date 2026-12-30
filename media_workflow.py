@@ -61,7 +61,7 @@ def infer_media_step(prompt):
     # it contains phrases such as "generate" and "image-generation prompt".
     # Do not wait for a downloadable image that Gemini will never attach.
     if (
-        re.search(r"\b(?:visual production|shot list|storyboard|checkpoint)s?\b", text)
+        re.search(r"\b(?:visual production|shot list|storyboard|checkpoints?)\b", text)
         and re.search(
             r"\b(?:checkpoint|timestamp|narration|visual objective|camera angle|list|plan|outline)\b",
             text,
@@ -74,7 +74,7 @@ def infer_media_step(prompt):
         # like "prepare a detailed 12-minute narration script" without
         # classifying the step as a video render.
         ("script", r"\b(?:write|create|prepare|draft|generate|develop)\b.{0,100}\b(?:script|script outline)\b"),
-        ("image", r"\b(?:create|generate|make|design|produce|prepare)\s+(?:(?:a|an|the|new|video|cover|youtube|illustrated)\s+)*(?:images?|illustrations?|visuals?|thumbnails?)\b"),
+        ("image", r"\b(?:create|generate|make|design|produce|prepare)\b.{0,100}\b(?:images?|illustrations?|visuals?|thumbnails?)\b"),
         ("video", r"\b(?:create|generate|make|produce|render)\s+(?:(?:a|an|the|new|final|full|documentary|youtube)\s+)*videos?\b"),
         ("upload", r"\b(?:upload|publish)\b.{0,100}\b(?:video|mp4|package)\b"),
     )

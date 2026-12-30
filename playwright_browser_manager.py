@@ -764,6 +764,23 @@ foreach ($root in $roots) {
 
             session_id = self._session_id()
             page = w.pages.get(session_id)
+            target_parts = urlsplit(target)
+            is_gemini_target = target_parts.netloc.lower() == "gemini.google.com"
+
+            def canonical_gemini_session(owner):
+                # Older media code used a service-specific child session for
+                # Gemini while EditorBridge used the workflow's base session.
+                # They still represent one workflow and must hand off the same
+                # tab instead of rejecting each other as concurrent owners.
+                legacy_suffix = ":media:gemini"
+                return owner[:-len(legacy_suffix)] if owner.endswith(legacy_suffix) else owner
+
+            def same_gemini_workflow(owner):
+                return (
+                    is_gemini_target
+                    and canonical_gemini_session(owner) == canonical_gemini_session(session_id)
+                )
+
             # ``pages`` is retained for resumable runs, so it is not by itself
             # an activity registry.  Ignore reservations that have not made a
             # browser call recently; otherwise a completed/failed workflow
@@ -772,11 +789,11 @@ foreach ($root in $roots) {
             assigned_by_other = {
                 item for sid, item in w.pages.items()
                 if sid != session_id
+                and not same_gemini_workflow(sid)
                 and item is not None
                 and not item.is_closed()
                 and w.media_session_heartbeats.get(sid, 0.0) >= active_after
             }
-            target_parts = urlsplit(target)
             def matches(candidate):
                 if candidate is None or candidate.is_closed():
                     return False
@@ -797,6 +814,21 @@ foreach ($root in $roots) {
                     )
                 return (actual.scheme, actual.netloc.lower(), actual.path, actual.query) == (
                     target_parts.scheme, target_parts.netloc.lower(), target_parts.path, target_parts.query
+                )
+
+            # If the workflow is reconnecting through the old media alias,
+            # take over its already assigned Gemini page even when the URL is
+            # about to change.  This keeps the one-tab-per-workflow behavior
+            # consistent across an app upgrade or an automatic resume.
+            if page is None and is_gemini_target:
+                page = next(
+                    (
+                        candidate for sid, candidate in w.pages.items()
+                        if same_gemini_workflow(sid)
+                        and candidate is not None
+                        and not candidate.is_closed()
+                    ),
+                    None,
                 )
 
             # Do not create a second tab and only then report a semantic
@@ -837,6 +869,22 @@ foreach ($root in $roots) {
                 page = attached.contexts[0].new_page()
             if not matches(page):
                 page.goto(target, wait_until="domcontentloaded", timeout=60000)
+            if is_gemini_target:
+                # Normalize this workflow's legacy alias so subsequent editor
+                # and media calls see one owner and one page assignment.
+                alias_heartbeats = [
+                    w.media_session_heartbeats.get(sid, 0.0)
+                    for sid in list(w.pages)
+                    if sid != session_id and same_gemini_workflow(sid)
+                ]
+                for sid in list(w.pages):
+                    if sid != session_id and same_gemini_workflow(sid):
+                        w.pages.pop(sid, None)
+                        w.media_session_heartbeats.pop(sid, None)
+                if alias_heartbeats:
+                    w.media_session_heartbeats[session_id] = max(
+                        [w.media_session_heartbeats.get(session_id, 0.0), *alias_heartbeats]
+                    )
             # A managed browser can retain duplicate tabs across an app
             # restart.  Reusing one matching tab is correct for this session;
             # close only matching tabs that are not owned by another active
