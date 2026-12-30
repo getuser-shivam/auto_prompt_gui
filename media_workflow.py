@@ -924,6 +924,37 @@ class MediaWorkflow:
             # empty value lets the bounded submission validator re-query it.
             return ""
 
+    @staticmethod
+    def _latest_user_turn(page):
+        """Read the newest submitted Gemini user turn from the live chat.
+
+        The manifest is written before and after each send, but a process
+        crash can still happen in the small window after Gemini accepted a
+        prompt and before the response checkpoint is saved.  Gemini's DOM has
+        a stable, screen-reader label for submitted user turns; use it as a
+        second idempotency source so a resumed step can reuse that turn rather
+        than inject the same prompt again.
+        """
+        try:
+            turns = page.locator("h5.screen-reader-user-query-label").evaluate_all(
+                """els => {
+                    if (!els.length) return [];
+                    const label = els[els.length - 1];
+                    const prompt = (label.parentElement?.querySelector('p.query-text-line')?.innerText
+                        || label.innerText || '').trim();
+                    const userTurn = label.closest('user-query');
+                    const response = userTurn?.nextElementSibling;
+                    return [{
+                        prompt,
+                        has_response: !!response && response.tagName.toLowerCase() === 'model-response',
+                        response_text: response?.innerText || ''
+                    }];
+                }"""
+            )
+            return turns[-1] if turns else {}
+        except Exception:
+            return {}
+
     def _validate_prompt_injection(self, page, prompt, before, timeout=15):
         """Confirm that Gemini accepted this exact authored prompt.
 
@@ -1879,6 +1910,17 @@ class MediaWorkflow:
                     self._save()
                 else:
                     return pending["before"], pending.get("phase") == "elicitation", False
+            # If a process died after Gemini accepted this step but before the
+            # response checkpoint was saved, the live chat is authoritative.
+            # Only use this recovery path when the current run explicitly
+            # recorded that it had started injecting this exact prompt; that
+            # prevents a new repeat cycle from reusing an older generic Step
+            # 26 turn from the same long-lived chat.
+            auto_state = self.manifest.get("auto_step") or {}
+            injection_started = (
+                auto_state.get("injection_started") is True
+                and auto_state.get("injection_prompt") == prompt
+            )
             if self._stop_visible(page):
                 # A generation may have been started manually or by an older
                 # runner process before its pending manifest was written. Do
@@ -1887,6 +1929,29 @@ class MediaWorkflow:
                 # completion, then inject the authored step once the composer
                 # is idle.
                 return self._snapshot(page), False, True
+            if injection_started:
+                existing_turn = self._latest_user_turn(page)
+                if existing_turn.get("prompt", "").strip() == prompt.strip():
+                    current = self._snapshot(page)
+                    active = self._stop_visible(page)
+                    response_count = int(current.get("count", 0) or 0)
+                    baseline_count = response_count - 1 if existing_turn.get("has_response") else response_count
+                    before = {"text": "", "media": [], "count": max(0, baseline_count)}
+                    self.manifest["pending"] = {
+                        "prompt": prompt,
+                        "before": before,
+                        "url": page.url,
+                        "injection_verified": True,
+                        "injection_reused": True,
+                        "injection_verified_at": datetime.now().isoformat(timespec="seconds"),
+                        "injection_response_count": response_count,
+                    }
+                    self._save()
+                    self.status(
+                        "injection",
+                        "Found the exact step already accepted in Gemini; reusing it instead of injecting a duplicate.",
+                    )
+                    return before, False, active is not None
             if not preserve_model:
                 self._select_model(page)
             before = self._snapshot(page)
@@ -3827,11 +3892,15 @@ class MediaWorkflow:
                 except ValueError:
                     continue
             if metadata is None:
-                response = self._send(
+                metadata_prompt = (
                     'Do not create, render, attach, or modify any media. Using only the completed video and script '
                     'already in this conversation, return exactly one valid JSON object and nothing else with '
                     '"title", "description", and "tags" (an array of strings) for the YouTube upload.'
                 )
+                state["injection_started"] = True
+                state["injection_prompt"] = metadata_prompt
+                self._save()
+                response = self._send(metadata_prompt)
                 try:
                     metadata = parse_metadata(response)
                 except ValueError:
@@ -3839,12 +3908,17 @@ class MediaWorkflow:
                     # structured response card is still settling. Ask once
                     # more with an unmistakable literal shape; never invent
                     # title/description fields locally from unrelated prose.
-                    response = self._send(
+                    metadata_prompt = (
                         'No media action is needed. Return only this JSON shape, filled with the finished video details: '
                         '{"title":"...","description":"...","tags":["..."]}. '
                         'Do not include markdown, commentary, or the word JSON outside the object.'
                     )
+                    state["injection_prompt"] = metadata_prompt
+                    self._save()
+                    response = self._send(metadata_prompt)
                     metadata = parse_metadata(response)
+                state.pop("injection_started", None)
+                state.pop("injection_prompt", None)
             self.manifest["metadata"] = metadata
             _write_json(self.run_dir / "metadata.json", metadata)
             (self.run_dir / "title.txt").write_text(metadata["title"], encoding="utf-8")
@@ -3869,17 +3943,26 @@ class MediaWorkflow:
                     "The named Gemini thumbnail was not available; requesting the exact title-card artifact."
                 )
                 if not state.get("thumbnail_ready"):
-                    self._send(
+                    thumbnail_prompt = (
                         "Create exactly one definitive YouTube thumbnail for this finished episode. "
                         "Use the title and subject already established in this chat. Return only the "
                         "finished native 1280x720 (16:9) title-card image that will be uploaded: "
                         "the कालदृष्टि channel badge, the Hindi episode title, the subject's portrait, "
                         "and the short English subtitle. Do not return a video frame, storyboard plate, "
                         "contact sheet, collage, or any alternate thumbnail. Do not use a generic "
-                        "split-screen poster. This exact image is the YouTube thumbnail.",
-                        expected="image",
+                        "split-screen poster. This exact image is the YouTube thumbnail."
                     )
+                    # Save the marker before sending.  If the runner dies
+                    # after Gemini accepts the image request, the resumed run
+                    # can validate/reuse that exact turn instead of asking for
+                    # a second thumbnail in the same chat.
+                    state["injection_started"] = True
+                    state["injection_prompt"] = thumbnail_prompt
+                    self._save()
+                    self._send(thumbnail_prompt, expected="image")
                     state["thumbnail_ready"] = True
+                    state.pop("injection_started", None)
+                    state.pop("injection_prompt", None)
                     self._save()
                 try:
                     self._download("thumbnail", allow_unlabelled_thumbnail=True)
@@ -3971,7 +4054,16 @@ class MediaWorkflow:
             self._save()
         if kind != "upload" and "response" not in state:
             expected = kind if kind in ("image", "video") else None
+            # Persist this marker before touching the browser.  If the
+            # process exits after Gemini accepts the prompt but before the
+            # response is checkpointed, the next run can inspect the live
+            # conversation and reuse that turn rather than sending it twice.
+            state["injection_started"] = True
+            state["injection_prompt"] = prompt
+            self._save()
             state["response"] = self._send(prompt, expected=expected)
+            state.pop("injection_started", None)
+            state.pop("injection_prompt", None)
             self._save()
         if kind == "image" and not state.get("downloaded"):
             count = self._call(lambda w: self._artifact_count(self._page(w, "gemini"), "image"))

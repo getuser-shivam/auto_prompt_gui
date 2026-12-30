@@ -169,6 +169,25 @@ class MediaTests(unittest.TestCase):
         )
         self.assertTrue(result["verified"])
 
+    def test_latest_user_turn_reads_submitted_gemini_prompt(self):
+        class Locator:
+            def evaluate_all(self, script):
+                return [{
+                    "prompt": "Create exactly one definitive YouTube thumbnail",
+                    "has_response": True,
+                    "response_text": "Generated the definitive YouTube thumbnail",
+                }]
+
+        class Page:
+            def locator(self, selector):
+                self.asserted_selector = selector
+                return Locator()
+
+        page = Page()
+        turn = MediaWorkflow._latest_user_turn(page)
+        self.assertEqual(turn["prompt"], "Create exactly one definitive YouTube thumbnail")
+        self.assertTrue(turn["has_response"])
+
     def test_media_browser_selection(self):
         edge = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Edge")
         chrome = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Chrome")
