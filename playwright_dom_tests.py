@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 
 from playwright_browser_manager import (
     PlaywrightBrowserManager,
+    PlaywrightBrowserSession,
     PlaywrightWorker,
     is_google_ai_studio_quota_error,
 )
@@ -29,6 +30,90 @@ class PlaywrightDomTests(unittest.TestCase):
 
         def inner_text(self, timeout=None):
             return self.text
+
+    def test_managed_gemini_connections_keep_workflow_context_on_worker_thread(self):
+        class FakePage:
+            def __init__(self, url, context):
+                self.url = url
+                self.context = context
+                self.closed = False
+
+            def is_closed(self):
+                return self.closed
+
+            def bring_to_front(self):
+                return None
+
+        class FakeBrowser:
+            def __init__(self, context):
+                self.contexts = [context]
+
+            def is_connected(self):
+                return True
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+        session_id = "workflow:Gemini Single Video Test"
+        target = "https://gemini.google.com/app/example-chat?pli=1"
+        context = FakeContext()
+        page = FakePage(target, context)
+        context.pages.append(page)
+        browser = FakeBrowser(context)
+        worker = SimpleNamespace(
+            browser=browser,
+            contexts=browser.contexts,
+            pages={session_id: page},
+            active_page=page,
+            active_session_id=session_id,
+            context=context,
+            _connected=True,
+            media_page_conflicts={},
+            media_session_heartbeats={session_id: time.monotonic()},
+        )
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._session_context = contextvars.ContextVar("managed_gemini_session_test", default="default")
+        manager._worker = worker
+        manager._existing_browser = lambda *args, **kwargs: browser
+
+        def execute_on_worker_thread(fn, timeout=60.0, progress=None):
+            result = {}
+
+            def invoke():
+                try:
+                    result["value"] = fn(worker)
+                except BaseException as exc:
+                    result["error"] = exc
+
+            thread = threading.Thread(target=invoke)
+            thread.start()
+            thread.join(timeout=timeout)
+            self.assertFalse(thread.is_alive(), "fake Playwright worker did not finish")
+            if "error" in result:
+                raise result["error"]
+            return result.get("value")
+
+        manager._execute = execute_on_worker_thread
+        session = PlaywrightBrowserSession(manager, session_id)
+
+        self.assertTrue(session.connect_managed_url(target, browser="Chrome"))
+        self.assertIs(worker.pages[session_id], page)
+        self.assertFalse(session.media_page_conflict())
+
+        # The generic CDP variant must also use the caller's context instead of
+        # looking for a non-existent page under the worker thread's "default".
+        self.assertTrue(session.connect_cdp_url(target, create_if_missing=False, browser="Chrome"))
+        self.assertIs(worker.pages[session_id], page)
+
+        other_session_id = "workflow:Other Workflow"
+        other_page = FakePage(target, context)
+        context.pages.append(other_page)
+        worker.pages[other_session_id] = other_page
+        worker.media_session_heartbeats[other_session_id] = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "already assigned to active workflow session"):
+            session.connect_managed_url(target, browser="Chrome")
+        self.assertEqual(len(context.pages), 2, "a collision must not create another Gemini tab")
 
     def test_publish_matching_does_not_confuse_visit_with_republish(self):
         republish = re.compile(r"^republish(?:\s*&\s*test|\s+and\s+test)?$", re.I)

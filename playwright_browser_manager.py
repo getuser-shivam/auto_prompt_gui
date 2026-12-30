@@ -684,13 +684,15 @@ foreach ($root in $roots) {
         if parsed.scheme != "https" or parsed.netloc.lower() not in allowed_hosts:
             raise ValueError("The browser target must be a Gemini or YouTube Studio HTTPS URL.")
         target = urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, parsed.fragment))
+        # Capture the workflow identity before dispatching to Playwright's
+        # worker thread. ContextVars do not automatically cross that boundary.
+        session_id = self._session_id()
 
         def _connect(w: PlaywrightWorker):
             errors = []
             attached_browser = self._existing_browser(w, None, errors, browser_preference=browser)
             if attached_browser is None:
                 return False
-            session_id = self._session_id()
             assigned = w.pages.get(session_id)
             contexts = attached_browser.contexts
             used_pages = list(w.pages.values())
@@ -746,6 +748,10 @@ foreach ($root in $roots) {
         preference = (browser or "Chrome").strip() or "Chrome"
         if preference not in {"Chrome", "Edge"}:
             raise ValueError("Select Edge or Chrome for the managed media browser.")
+        # Capture on the caller's workflow context; the worker thread has its
+        # own ContextVar context and would otherwise use the shared "default"
+        # reservation, falsely colliding with this workflow's existing tab.
+        session_id = self._session_id()
 
         def _connect(w: PlaywrightWorker):
             attached = None
@@ -762,7 +768,6 @@ foreach ($root in $roots) {
                 else:
                     attached = self._start_managed_chrome_browser(w, errors)
 
-            session_id = self._session_id()
             page = w.pages.get(session_id)
             target_parts = urlsplit(target)
             is_gemini_target = target_parts.netloc.lower() == "gemini.google.com"
