@@ -785,6 +785,21 @@ foreach ($root in $roots) {
                 page = attached.contexts[0].new_page()
             if not matches(page):
                 page.goto(target, wait_until="domcontentloaded", timeout=60000)
+            # A managed browser can retain duplicate tabs across an app
+            # restart.  Reusing one matching tab is correct for this session;
+            # close only matching tabs that are not owned by another active
+            # workflow.  Never close a page listed in ``assigned_by_other``:
+            # that is a real concurrent workflow and must remain isolated.
+            for context in attached.contexts:
+                for duplicate in list(context.pages):
+                    if duplicate is page or duplicate in assigned_by_other:
+                        continue
+                    if not matches(duplicate):
+                        continue
+                    try:
+                        duplicate.close()
+                    except Exception:
+                        pass
             # A second session using the exact Gemini conversation is still a
             # semantic collision even though it now has its own browser tab.
             # Record it so MediaWorkflow can fail/redirect explicitly instead
