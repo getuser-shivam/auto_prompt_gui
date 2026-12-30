@@ -781,6 +781,20 @@ foreach ($root in $roots) {
                 if candidate is None or candidate.is_closed():
                     return False
                 actual = urlsplit(candidate.url)
+                # Gemini adds/removes harmless launch flags (for example
+                # ``pli=1``) while navigating the same conversation.  Match
+                # the chat route, not the transient query string, otherwise a
+                # reconnect to one workflow opens a second tab for the same
+                # /app/<chat-id>.  Keep exact URL matching for YouTube Studio.
+                if target_parts.netloc.lower() == "gemini.google.com":
+                    def chat_route(path):
+                        path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
+                        return path.rstrip("/") or "/"
+                    return (
+                        actual.scheme == target_parts.scheme
+                        and actual.netloc.lower() == target_parts.netloc.lower()
+                        and chat_route(actual.path) == chat_route(target_parts.path)
+                    )
                 return (actual.scheme, actual.netloc.lower(), actual.path, actual.query) == (
                     target_parts.scheme, target_parts.netloc.lower(), target_parts.path, target_parts.query
                 )
