@@ -2497,6 +2497,7 @@ class AutoPromptGUI:
                     "media workflow cancelled",
                     "previous media step is unresolved",
                     "previous gemini prompt is unresolved",
+                    "gemini chat collision",
                     "different media urls",
                     "upload already started and was saved",
                     "one-time channel verification",
