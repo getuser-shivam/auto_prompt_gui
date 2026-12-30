@@ -176,17 +176,17 @@ class MediaTests(unittest.TestCase):
                     "prompt": "Create exactly one definitive YouTube thumbnail",
                     "has_response": True,
                     "response_text": "Generated the definitive YouTube thumbnail",
+                    "turn_count": 12,
                 }]
 
         class Page:
             def locator(self, selector):
-                self.asserted_selector = selector
                 return Locator()
 
-        page = Page()
-        turn = MediaWorkflow._latest_user_turn(page)
+        turn = MediaWorkflow._latest_user_turn(Page())
         self.assertEqual(turn["prompt"], "Create exactly one definitive YouTube thumbnail")
         self.assertTrue(turn["has_response"])
+        self.assertEqual(turn["turn_count"], 12)
 
     def test_media_browser_selection(self):
         edge = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Edge")

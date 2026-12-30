@@ -926,15 +926,7 @@ class MediaWorkflow:
 
     @staticmethod
     def _latest_user_turn(page):
-        """Read the newest submitted Gemini user turn from the live chat.
-
-        The manifest is written before and after each send, but a process
-        crash can still happen in the small window after Gemini accepted a
-        prompt and before the response checkpoint is saved.  Gemini's DOM has
-        a stable, screen-reader label for submitted user turns; use it as a
-        second idempotency source so a resumed step can reuse that turn rather
-        than inject the same prompt again.
-        """
+        """Read the newest submitted Gemini user turn from the live chat."""
         try:
             turns = page.locator("h5.screen-reader-user-query-label").evaluate_all(
                 """els => {
@@ -947,7 +939,8 @@ class MediaWorkflow:
                     return [{
                         prompt,
                         has_response: !!response && response.tagName.toLowerCase() === 'model-response',
-                        response_text: response?.innerText || ''
+                        response_text: response?.innerText || '',
+                        turn_count: els.length,
                     }];
                 }"""
             )
@@ -1910,17 +1903,20 @@ class MediaWorkflow:
                     self._save()
                 else:
                     return pending["before"], pending.get("phase") == "elicitation", False
-            # If a process died after Gemini accepted this step but before the
-            # response checkpoint was saved, the live chat is authoritative.
-            # Only use this recovery path when the current run explicitly
-            # recorded that it had started injecting this exact prompt; that
-            # prevents a new repeat cycle from reusing an older generic Step
-            # 26 turn from the same long-lived chat.
+            # A process can exit after Gemini accepts the prompt but before
+            # the response checkpoint is saved. Reuse that live turn only when
+            # this run recorded that it started injecting this exact prompt.
+            # The per-run user-turn baseline prevents a new cycle from
+            # mistaking an older identical Step 02/Step 26 prompt for its own.
             auto_state = self.manifest.get("auto_step") or {}
             injection_started = (
                 auto_state.get("injection_started") is True
                 and auto_state.get("injection_prompt") == prompt
             )
+            if injection_started and "injection_user_count_before" not in auto_state:
+                existing_turn = self._latest_user_turn(page)
+                auto_state["injection_user_count_before"] = int(existing_turn.get("turn_count", 0) or 0)
+                self._save()
             if self._stop_visible(page):
                 # A generation may have been started manually or by an older
                 # runner process before its pending manifest was written. Do
@@ -1931,7 +1927,12 @@ class MediaWorkflow:
                 return self._snapshot(page), False, True
             if injection_started:
                 existing_turn = self._latest_user_turn(page)
-                if existing_turn.get("prompt", "").strip() == prompt.strip():
+                count_before = int(auto_state.get("injection_user_count_before", 0) or 0)
+                turn_count = int(existing_turn.get("turn_count", 0) or 0)
+                if (
+                    existing_turn.get("prompt", "").strip() == prompt.strip()
+                    and turn_count > count_before
+                ):
                     current = self._snapshot(page)
                     active = self._stop_visible(page)
                     response_count = int(current.get("count", 0) or 0)
@@ -3919,6 +3920,7 @@ class MediaWorkflow:
                     metadata = parse_metadata(response)
                 state.pop("injection_started", None)
                 state.pop("injection_prompt", None)
+                state.pop("injection_user_count_before", None)
             self.manifest["metadata"] = metadata
             _write_json(self.run_dir / "metadata.json", metadata)
             (self.run_dir / "title.txt").write_text(metadata["title"], encoding="utf-8")
@@ -3952,10 +3954,6 @@ class MediaWorkflow:
                         "contact sheet, collage, or any alternate thumbnail. Do not use a generic "
                         "split-screen poster. This exact image is the YouTube thumbnail."
                     )
-                    # Save the marker before sending.  If the runner dies
-                    # after Gemini accepts the image request, the resumed run
-                    # can validate/reuse that exact turn instead of asking for
-                    # a second thumbnail in the same chat.
                     state["injection_started"] = True
                     state["injection_prompt"] = thumbnail_prompt
                     self._save()
@@ -3963,6 +3961,7 @@ class MediaWorkflow:
                     state["thumbnail_ready"] = True
                     state.pop("injection_started", None)
                     state.pop("injection_prompt", None)
+                    state.pop("injection_user_count_before", None)
                     self._save()
                 try:
                     self._download("thumbnail", allow_unlabelled_thumbnail=True)
@@ -4054,16 +4053,13 @@ class MediaWorkflow:
             self._save()
         if kind != "upload" and "response" not in state:
             expected = kind if kind in ("image", "video") else None
-            # Persist this marker before touching the browser.  If the
-            # process exits after Gemini accepts the prompt but before the
-            # response is checkpointed, the next run can inspect the live
-            # conversation and reuse that turn rather than sending it twice.
             state["injection_started"] = True
             state["injection_prompt"] = prompt
             self._save()
             state["response"] = self._send(prompt, expected=expected)
             state.pop("injection_started", None)
             state.pop("injection_prompt", None)
+            state.pop("injection_user_count_before", None)
             self._save()
         if kind == "image" and not state.get("downloaded"):
             count = self._call(lambda w: self._artifact_count(self._page(w, "gemini"), "image"))
