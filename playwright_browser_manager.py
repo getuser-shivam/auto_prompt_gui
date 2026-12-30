@@ -785,6 +785,27 @@ foreach ($root in $roots) {
                     target_parts.scheme, target_parts.netloc.lower(), target_parts.path, target_parts.query
                 )
 
+            # Do not create a second tab and only then report a semantic
+            # collision.  Two live media sessions on the same Gemini /app URL
+            # share one server-side conversation, so opening a spare tab is
+            # both misleading in the UI and unsafe for prompt routing.
+            active_matching_owner = next(
+                (
+                    sid for sid, candidate in w.pages.items()
+                    if sid != session_id
+                    and candidate in assigned_by_other
+                    and matches(candidate)
+                ),
+                None,
+            )
+            if active_matching_owner is not None:
+                w.media_page_conflicts[session_id] = True
+                raise RuntimeError(
+                    "Gemini chat collision: this chat URL is already assigned to "
+                    f"active workflow session {active_matching_owner}. Use a unique "
+                    "Gemini Task chat URL for each concurrent workflow; no new tab was opened."
+                )
+
             # Reuse an already-open managed page after the runner restarts.
             # Creating a new tab on every reconnect left several copies of the
             # same Gemini chat open; a prompt could be typed into one copy
