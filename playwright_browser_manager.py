@@ -108,6 +108,11 @@ class PlaywrightWorker(threading.Thread):
         self.active_session_id = "default"
         self.submission_state = {}
         self.usage_state = {}
+        # Media workflows share one managed browser process, but each session
+        # must own a different tab.  Keeping the ownership table on the
+        # worker lets connect_managed_url exclude a page already assigned to
+        # another workflow, even when both workflows use the same service URL.
+        self.media_page_conflicts = {}
         self._connected = False
         self.browser_port = None
 
@@ -303,6 +308,18 @@ class PlaywrightBrowserManager:
     def get_connection_error(self) -> str:
         """Return the last explicit connection error for the calling workflow."""
         return self._connection_errors.get(self._session_id(), "")
+
+    def media_page_conflict(self) -> bool:
+        """Return whether this session's last media connection shared a URL.
+
+        Browser tabs are isolated by session, but two tabs pointed at the same
+        Gemini ``/app/<chat>`` still share the server-side conversation.  The
+        media workflow uses this signal to stop before prompts can be mixed.
+        """
+        worker = self._worker
+        if worker is None:
+            return False
+        return bool(getattr(worker, "media_page_conflicts", {}).get(self._session_id(), False))
 
     @staticmethod
     def _exception_detail(error: Exception) -> str:
@@ -741,6 +758,10 @@ foreach ($root in $roots) {
 
             session_id = self._session_id()
             page = w.pages.get(session_id)
+            assigned_by_other = {
+                item for sid, item in w.pages.items()
+                if sid != session_id and item is not None and not item.is_closed()
+            }
             target_parts = urlsplit(target)
             def matches(candidate):
                 if candidate is None or candidate.is_closed():
@@ -754,16 +775,25 @@ foreach ($root in $roots) {
             # Creating a new tab on every reconnect left several copies of the
             # same Gemini chat open; a prompt could be typed into one copy
             # while completion was read from another.
-            if not matches(page):
+            if not matches(page) or page in assigned_by_other:
                 page = next(
                     (candidate for context in attached.contexts for candidate in context.pages
-                     if matches(candidate)),
+                     if matches(candidate) and candidate not in assigned_by_other),
                     None,
                 )
             if page is None:
                 page = attached.contexts[0].new_page()
             if not matches(page):
                 page.goto(target, wait_until="domcontentloaded", timeout=60000)
+            # A second session using the exact Gemini conversation is still a
+            # semantic collision even though it now has its own browser tab.
+            # Record it so MediaWorkflow can fail/redirect explicitly instead
+            # of silently mixing prompts and responses.
+            w.media_page_conflicts[session_id] = any(
+                candidate not in (None, page) and matches(candidate)
+                for sid, candidate in w.pages.items()
+                if sid != session_id and candidate is not None and not candidate.is_closed()
+            )
             w.active_page = page
             w.pages[session_id] = page
             w.context = page.context

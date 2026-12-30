@@ -60,18 +60,21 @@ class MediaTests(unittest.TestCase):
             def __init__(self):
                 self.fills = []
                 self.presses = []
+                self.value = ""
 
             def get_attribute(self, name):
                 return "true" if name == "contenteditable" else None
 
-            def inner_text(self):
-                return ""
+            def inner_text(self, **kwargs):
+                return self.value
 
             def fill(self, value):
                 self.fills.append(value)
+                self.value = value
 
             def press(self, key):
                 self.presses.append(key)
+                self.value = ""
 
         class Page:
             def __init__(self):
@@ -130,6 +133,41 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(calls, ["refresh"])
             self.assertEqual(page.reloads, 1)
             self.assertEqual(composer.fills, ["Create the images"])
+
+    def test_prompt_injection_validator_rejects_unchanged_composer(self):
+        class Composer:
+            def get_attribute(self, name):
+                return "true" if name == "contenteditable" else None
+
+            def inner_text(self, **kwargs):
+                return "Create the images"
+
+        workflow = MediaWorkflow("inject-fail", gemini=GEMINI, youtube=YOUTUBE)
+        workflow.cancel.set()
+        workflow._composer = lambda page: Composer()
+        workflow._snapshot = lambda page: {"text": "", "media": [], "count": 0}
+        workflow._stop_visible = lambda page: False
+        with self.assertRaisesRegex(RuntimeError, "injection was not confirmed"):
+            workflow._validate_prompt_injection(
+                object(), "Create the images", {"text": "", "media": [], "count": 0}
+            )
+
+    def test_prompt_injection_validator_accepts_active_generation(self):
+        class Composer:
+            def get_attribute(self, name):
+                return "true" if name == "contenteditable" else None
+
+            def inner_text(self, **kwargs):
+                return "Create the images"
+
+        workflow = MediaWorkflow("inject-ok", gemini=GEMINI, youtube=YOUTUBE)
+        workflow._composer = lambda page: Composer()
+        workflow._snapshot = lambda page: {"text": "", "media": [], "count": 0}
+        workflow._stop_visible = lambda page: object()
+        result = workflow._validate_prompt_injection(
+            object(), "Create the images", {"text": "", "media": [], "count": 0}
+        )
+        self.assertTrue(result["verified"])
 
     def test_media_browser_selection(self):
         edge = MediaWorkflow("test", gemini=GEMINI, youtube=YOUTUBE, browser="Edge")

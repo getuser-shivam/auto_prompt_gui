@@ -629,6 +629,17 @@ class MediaWorkflow:
                 "Open the Gemini or YouTube page in that runner browser, sign in once if needed, "
                 "then click Connect / Open Media again."
             )
+        if service == "gemini" and session.media_page_conflict():
+            # A separate browser tab is not enough for Gemini: two tabs on the
+            # same /app/<chat> route share the same conversation and can make a
+            # Step 26 response look like an older step.  Fail before injection
+            # with an actionable diagnostic rather than waiting an hour for a
+            # response that belongs to another workflow.
+            raise RuntimeError(
+                "Gemini chat collision: this chat URL is already assigned to another "
+                "running workflow. Use a unique Gemini Task chat URL for each "
+                "concurrent workflow; the browser tab was kept isolated and no prompt was sent."
+            )
         now = time.monotonic()
         last = self._last_refresh.get(service)
         if last is not None and now - last >= MEDIA_REFRESH_INTERVAL:
@@ -900,6 +911,62 @@ class MediaWorkflow:
             if found is not None:
                 return found
         raise RuntimeError("Gemini chat input is unavailable. Open the chat and sign in if needed.")
+
+    @staticmethod
+    def _composer_text(composer):
+        """Read a Gemini composer without assuming textarea vs contenteditable."""
+        try:
+            if composer.get_attribute("contenteditable") == "true":
+                return (composer.inner_text(timeout=1000) or "").strip()
+            return (composer.input_value(timeout=1000) or "").strip()
+        except Exception:
+            # A detached Angular composer is a transient state.  Returning an
+            # empty value lets the bounded submission validator re-query it.
+            return ""
+
+    def _validate_prompt_injection(self, page, prompt, before, timeout=15):
+        """Confirm that Gemini accepted this exact authored prompt.
+
+        ``fill`` succeeding only proves that Playwright wrote into a DOM node;
+        it does not prove that Gemini's live composer submitted the turn.  A
+        wrong/stale tab used to leave Step 26 waiting for the full one-hour
+        generation timeout.  Require a bounded acknowledgement instead: the
+        draft must leave the composer or Gemini must expose a new response or
+        active generation control.  If none appears, fail immediately so the
+        engine can retry the injection without waiting for a false response.
+        """
+        expected = (prompt or "").strip()
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        last_draft = expected
+        while time.monotonic() < deadline and not self.cancel.is_set():
+            try:
+                composer = self._composer(page)
+                draft = self._composer_text(composer)
+                current = self._snapshot(page)
+                active = self._stop_visible(page)
+                response_changed = (
+                    current.get("count", 0) > (before or {}).get("count", 0)
+                    or current != (before or {})
+                )
+                last_draft = draft
+                # Gemini can keep the authored text visible while the active
+                # Stop control is already present.  That is a valid accepted
+                # submission; only an unchanged draft with no live signal is
+                # considered an injection failure.
+                if active is not None or response_changed or draft != expected:
+                    return {
+                        "verified": True,
+                        "draft": draft,
+                        "response_count": current.get("count", 0),
+                    }
+            except Exception:
+                pass
+            self.cancel.wait(0.25)
+        raise RuntimeError(
+            "Gemini prompt injection was not confirmed: the authored Step was not "
+            f"accepted by the live composer (draft length {len(last_draft)}). "
+            "No response was waited for or resent."
+        )
 
     @staticmethod
     def _active_stop_control(page):
@@ -1276,6 +1343,11 @@ class MediaWorkflow:
         composer = self._composer(page)
         before = self._snapshot(page)
         composer.fill(rollover_prompt)
+        if self._composer_text(composer) != rollover_prompt.strip():
+            raise RuntimeError(
+                "Gemini prompt injection failed in the fresh Task chat: the exact "
+                "workflow instruction was not present in the composer."
+            )
         self._ensure_active()
         try:
             composer.press("Enter")
@@ -1287,6 +1359,7 @@ class MediaWorkflow:
                 send.click(force=True, timeout=5000)
             except Exception:
                 send.evaluate("el => el.click()")
+        verification = self._validate_prompt_injection(page, rollover_prompt, before)
         # Gemini assigns the new /app/<id> route immediately after the first
         # task prompt is accepted.  Keep /app as a valid fallback for builds
         # that delay route assignment until the response begins.
@@ -1335,6 +1408,9 @@ class MediaWorkflow:
             "url": self.gemini,
             "model": self._current_gemini_model(page) or self._active_gemini_model or MEDIA_FALLBACK_MODEL,
             "workspace_rollover": True,
+            "injection_verified": True,
+            "injection_verified_at": datetime.now().isoformat(timespec="seconds"),
+            "injection_response_count": verification.get("response_count", 0),
         }
         self._save()
         self.status("workspace_rollover", f"Workspace full; continued in Task chat {title}.")
@@ -1757,6 +1833,31 @@ class MediaWorkflow:
                 same_chat = self._same_gemini_chat(pending.get("url", ""), page.url)
                 if pending["prompt"] != prompt or not same_chat:
                     raise RuntimeError("A previous Gemini prompt is unresolved. Review the chat before starting a new run.")
+                # Newer manifests record an explicit injection acknowledgement.
+                # Older manifests do not, so validate their live composer once
+                # before deciding whether the pending turn is still active.
+                if not pending.get("injection_verified"):
+                    before = pending.get("before") or {}
+                    draft = self._composer_text(self._composer(page))
+                    current = self._snapshot(page)
+                    active = self._stop_visible(page)
+                    accepted = bool(
+                        active is not None
+                        or current.get("count", 0) > before.get("count", 0)
+                        or draft != prompt.strip()
+                    )
+                    if accepted:
+                        pending["injection_verified"] = True
+                        pending["injection_verified_at"] = datetime.now().isoformat(timespec="seconds")
+                        self.manifest["pending"] = pending
+                        self._save()
+                    else:
+                        # The old run left the authored text unsent.  Clear
+                        # only the checkpoint and re-inject it once; do not
+                        # wait on an unrelated stale response.
+                        self.manifest.pop("pending", None)
+                        self._save()
+                        self.status("injection", "Previous Gemini prompt was not accepted; reinjecting the exact step.")
                 # On app restart the manifest is loaded before the browser
                 # state.  If Gemini is still actively generating this exact
                 # pending prompt, consume that response first.  Returning
@@ -1812,6 +1913,14 @@ class MediaWorkflow:
                 # avoid creating a duplicate draft.
                 pass
             composer.fill(prompt)
+            written = self._composer_text(composer)
+            if written != prompt.strip():
+                self.manifest.pop("pending", None)
+                self._save()
+                raise RuntimeError(
+                    "Gemini prompt injection failed: the live composer did not contain "
+                    "the exact authored Step after it was filled."
+                )
             self._ensure_active()
             self.manifest["pending"] = {
                 "prompt": prompt,
@@ -1844,6 +1953,16 @@ class MediaWorkflow:
                     send.evaluate("el => el.click()")
             else:
                 composer.press("Enter")
+            verification = self._validate_prompt_injection(page, prompt, before)
+            pending = self.manifest.get("pending") or {}
+            pending.update({
+                "injection_verified": True,
+                "injection_verified_at": datetime.now().isoformat(timespec="seconds"),
+                "injection_response_count": verification.get("response_count", 0),
+            })
+            self.manifest["pending"] = pending
+            self._save()
+            self.status("injection", "Gemini accepted the authored step; waiting for its own response.")
             return before, False, False
 
         def wait_for_response(before, deadline, *, clear_pending=True, expected_kind=expected):
