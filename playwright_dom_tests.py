@@ -31,6 +31,80 @@ class PlaywrightDomTests(unittest.TestCase):
         def inner_text(self, timeout=None):
             return self.text
 
+    def test_workflow_sessions_execute_browser_calls_on_separate_workers(self):
+        class FakePage:
+            def __init__(self, url):
+                self.url = url
+
+            def set_default_timeout(self, _timeout):
+                return None
+
+            def set_default_navigation_timeout(self, _timeout):
+                return None
+
+        slow_id, fast_id = "workflow:slow", "workflow:fast"
+        slow_page = FakePage("https://aistudio.google.com/apps/slow")
+        fast_page = FakePage("https://gemini.google.com/app/fast")
+        slow_worker, fast_worker = PlaywrightWorker(), PlaywrightWorker()
+        slow_worker.name = "PlaywrightWorker:test-slow"
+        fast_worker.name = "PlaywrightWorker:test-fast"
+        slow_worker.start()
+        fast_worker.start()
+        self.assertTrue(slow_worker._ready_event.wait(5.0))
+        self.assertTrue(fast_worker._ready_event.wait(5.0))
+        slow_worker.pages[slow_id] = slow_page
+        fast_worker.pages[fast_id] = fast_page
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._worker = None
+        manager._workers = {slow_id: slow_worker, fast_id: fast_worker}
+        manager._workers_lock = threading.RLock()
+        manager._session_state_lock = threading.RLock()
+        manager._session_heartbeats = {}
+        manager._session_targets = {}
+        manager._session_active_calls = {}
+        manager._session_context = contextvars.ContextVar("parallel_workflow_test", default="default")
+
+        slow_started = threading.Event()
+        fast_finished = threading.Event()
+        slow_finished = threading.Event()
+        result = {}
+
+        def run_slow():
+            manager._session_context.set(slow_id)
+
+            def operation(worker):
+                self.assertIs(worker.active_page, slow_page)
+                slow_started.set()
+                time.sleep(0.3)
+                return worker.active_page.url
+
+            result["slow"] = manager._execute(operation)
+            slow_finished.set()
+
+        def run_fast():
+            manager._session_context.set(fast_id)
+            self.assertTrue(slow_started.wait(1.0))
+            result["fast"] = manager._execute(lambda worker: worker.active_page.url, timeout=0.15)
+            fast_finished.set()
+
+        slow_thread = threading.Thread(target=run_slow)
+        fast_thread = threading.Thread(target=run_fast)
+        try:
+            self.assertIsNot(slow_worker, fast_worker)
+            slow_thread.start()
+            fast_thread.start()
+            fast_thread.join(2.0)
+            self.assertTrue(fast_finished.is_set(), "the fast workflow queued behind the slow workflow")
+            self.assertFalse(slow_finished.is_set(), "the fast result should arrive while the other tab is still busy")
+            slow_thread.join(2.0)
+            self.assertEqual(result["slow"], slow_page.url)
+            self.assertEqual(result["fast"], fast_page.url)
+        finally:
+            slow_worker._q.put(None)
+            fast_worker._q.put(None)
+            slow_worker.join(timeout=5.0)
+            fast_worker.join(timeout=5.0)
+
     def test_managed_gemini_connections_keep_workflow_context_on_worker_thread(self):
         class FakePage:
             def __init__(self, url, context):
@@ -75,6 +149,14 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager._session_context = contextvars.ContextVar("managed_gemini_session_test", default="default")
         manager._worker = worker
+        manager._workers = {"default": worker}
+        manager._workers_lock = threading.RLock()
+        manager._session_state_lock = threading.RLock()
+        manager._session_heartbeats = {}
+        manager._session_targets = {}
+        manager._session_active_calls = {}
+        manager._browser_launch_lock = threading.Lock()
+        manager._page_assignment_lock = threading.Lock()
         manager._existing_browser = lambda *args, **kwargs: browser
 
         def execute_on_worker_thread(fn, timeout=60.0, progress=None):
@@ -114,6 +196,70 @@ class PlaywrightDomTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already assigned to active workflow session"):
             session.connect_managed_url(target, browser="Chrome")
         self.assertEqual(len(context.pages), 2, "a collision must not create another Gemini tab")
+
+    def test_managed_gemini_connections_detect_cross_worker_chat_collision(self):
+        class FakePage:
+            def __init__(self, url, context):
+                self.url = url
+                self.context = context
+
+            def is_closed(self):
+                return False
+
+            def bring_to_front(self):
+                return None
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+            def new_page(self):
+                raise AssertionError("a duplicate Gemini chat tab must not be created")
+
+        class FakeBrowser:
+            def __init__(self, context):
+                self.contexts = [context]
+
+            def is_connected(self):
+                return True
+
+        session_a = "workflow:Gemini A"
+        session_b = "workflow:Gemini B"
+        target = "https://gemini.google.com/app/shared-chat?pli=1"
+        context = FakeContext()
+        page = FakePage(target, context)
+        context.pages.append(page)
+        browser = FakeBrowser(context)
+        worker = SimpleNamespace(
+            browser=browser,
+            pages={},
+            active_page=None,
+            active_session_id="default",
+            context=context,
+            _connected=True,
+            media_page_conflicts={},
+            media_session_heartbeats={},
+        )
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._session_context = contextvars.ContextVar("cross_worker_collision_test", default=session_b)
+        manager._session_state_lock = threading.RLock()
+        manager._browser_launch_lock = threading.Lock()
+        manager._session_targets = {session_a: target}
+        manager._session_heartbeats = {session_a: 0.0}
+        manager._session_active_calls = {session_a: 1}
+        manager._page_assignment_lock = threading.Lock()
+        manager._worker = worker
+        manager._workers = {session_b: worker}
+        manager._workers_lock = threading.RLock()
+
+        def execute_on_session_worker(fn, timeout=60.0, progress=None):
+            worker.active_session_id = session_b
+            worker.active_page = worker.pages.get(session_b)
+            return fn(worker)
+
+        manager._execute = execute_on_session_worker
+        with self.assertRaisesRegex(RuntimeError, "already assigned to active workflow session"):
+            manager.connect_managed_url(target, browser="Chrome")
 
     def test_send_prompt_verifies_text_after_fill_timeout_before_one_send(self):
         prompt = "First line\n\nSecond line with Unicode: कालदृष्टि"
@@ -639,6 +785,8 @@ class PlaywrightDomTests(unittest.TestCase):
 
         manager = object.__new__(PlaywrightBrowserManager)
         manager._worker = Worker()
+        manager._workers = {"portfolio": manager._worker}
+        manager._workers_lock = threading.RLock()
         manager._session_context = contextvars.ContextVar("busy_connection_test", default="portfolio")
 
         def busy_execute(_fn, timeout=60.0):

@@ -227,6 +227,14 @@ class PlaywrightBrowserManager:
         self.cdp_port = cdp_port
         self._worker: Optional[PlaywrightWorker] = None
         self._session_context = contextvars.ContextVar("playwright_browser_session", default="default")
+        self._workers: Dict[str, PlaywrightWorker] = {}
+        self._workers_lock = threading.RLock()
+        self._session_state_lock = threading.RLock()
+        self._session_heartbeats: Dict[str, float] = {}
+        self._session_targets: Dict[str, str] = {}
+        self._session_active_calls: Dict[str, int] = {}
+        self._browser_launch_lock = threading.Lock()
+        self._page_assignment_lock = threading.Lock()
         self._model_rotation_errors: Dict[str, str] = {}
         self._connection_errors: Dict[str, str] = {}
         self._target_redirects: Dict[str, tuple[str, str]] = {}
@@ -250,6 +258,12 @@ class PlaywrightBrowserManager:
             previous_session = worker.active_session_id
             worker.active_session_id = session_id
             worker.active_page = worker.pages.get(session_id)
+            with self._session_state_lock:
+                now = time.monotonic()
+                self._session_active_calls[session_id] = self._session_active_calls.get(session_id, 0) + 1
+                self._session_heartbeats[session_id] = now
+                if worker.active_page is not None:
+                    self._session_targets[session_id] = worker.active_page.url
             try:
                 if worker.active_page is not None:
                     # Prevent a single locator with no explicit timeout from
@@ -262,19 +276,65 @@ class PlaywrightBrowserManager:
                 result = fn(worker)
                 if worker.active_page is not None:
                     worker.pages[session_id] = worker.active_page
-                worker.media_session_heartbeats[session_id] = time.monotonic()
                 return result
             finally:
+                finished_at = time.monotonic()
+                worker.media_session_heartbeats[session_id] = finished_at
+                with self._session_state_lock:
+                    self._session_heartbeats[session_id] = finished_at
+                    if worker.active_page is not None:
+                        self._session_targets[session_id] = worker.active_page.url
+                    active_calls = self._session_active_calls.get(session_id, 0) - 1
+                    if active_calls > 0:
+                        self._session_active_calls[session_id] = active_calls
+                    else:
+                        self._session_active_calls.pop(session_id, None)
                 worker.active_page = previous_page
                 worker.active_session_id = previous_session
 
-        return self._worker.execute(_in_session, timeout=timeout, progress=progress)
+        worker = self._get_worker(session_id, create=True)
+        return worker.execute(_in_session, timeout=timeout, progress=progress)
 
-    def _start_worker(self):
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = PlaywrightWorker()
-            self._worker.start()
-            self._worker._ready_event.wait(timeout=5.0)
+    def _start_worker(self, session_id: str = "default"):
+        """Create one Playwright thread per workflow session.
+
+        A workflow may keep a browser operation in a waiter for several
+        minutes (YouTube ingest/upload and generation polling). With a single
+        global worker, every other workflow queues behind it and times out
+        despite owning a separate tab. Dedicated threads preserve Playwright's
+        thread affinity while letting separate workflow tabs make progress.
+        """
+        with self._workers_lock:
+            worker = self._workers.get(session_id)
+            if worker is not None and worker.is_alive():
+                return worker
+            if session_id == "default" and self._worker is not None and self._worker.is_alive():
+                worker = self._worker
+            else:
+                worker = PlaywrightWorker()
+                worker.name = f"PlaywrightWorker:{session_id}"
+                worker.start()
+                worker._ready_event.wait(timeout=5.0)
+            self._workers[session_id] = worker
+            if session_id == "default":
+                self._worker = worker
+            return worker
+
+    def _get_worker(self, session_id: Optional[str] = None, *, create: bool = True):
+        session_id = session_id or self._session_id()
+        with self._workers_lock:
+            worker = self._workers.get(session_id)
+            # Preserve compatibility with tests and older integrations that
+            # assign the legacy default worker directly.
+            if worker is None and session_id == "default":
+                worker = getattr(self, "_worker", None)
+                if worker is not None:
+                    self._workers[session_id] = worker
+            if worker is not None and worker.is_alive():
+                return worker
+        if not create:
+            return None
+        return self._start_worker(session_id)
 
     # ═══════════════════════════════════════════════════
     # CONNECTION & LAUNCH MANAGEMENT
@@ -282,13 +342,14 @@ class PlaywrightBrowserManager:
 
     def is_connected(self) -> bool:
         """Check if currently connected to a browser page with active DOM."""
-        if not self._worker or not self._worker.is_alive():
+        worker = self._get_worker(create=False)
+        if worker is None or not worker.is_alive():
             return False
         session_id = self._session_id()
         # The Playwright worker is shared by all workflows and the GUI monitor.
         # Keep the last known page mapping so a busy queue is not mistaken for a
         # disconnected browser. The next DOM operation will verify it on-worker.
-        known_page = bool(self._worker.pages.get(session_id))
+        known_page = bool(worker.pages.get(session_id))
         try:
             def _check(w: PlaywrightWorker) -> bool:
                 if not w.active_page:
@@ -322,7 +383,7 @@ class PlaywrightBrowserManager:
         Gemini ``/app/<chat>`` still share the server-side conversation.  The
         media workflow uses this signal to stop before prompts can be mixed.
         """
-        worker = self._worker
+        worker = self._get_worker(create=False)
         if worker is None:
             return False
         return bool(getattr(worker, "media_page_conflicts", {}).get(self._session_id(), False))
@@ -688,7 +749,7 @@ foreach ($root in $roots) {
         # worker thread. ContextVars do not automatically cross that boundary.
         session_id = self._session_id()
 
-        def _connect(w: PlaywrightWorker):
+        def _connect_page(w: PlaywrightWorker):
             errors = []
             attached_browser = self._existing_browser(w, None, errors, browser_preference=browser)
             if attached_browser is None:
@@ -726,6 +787,12 @@ foreach ($root in $roots) {
             page.bring_to_front()
             return True
 
+        def _connect(w: PlaywrightWorker):
+            # A second worker must not claim the same unassigned about:blank
+            # tab while the first session is navigating it to its target.
+            with self._page_assignment_lock:
+                return _connect_page(w)
+
         return bool(self._execute(_connect, timeout=180.0))
 
     def connect_managed_url(self, url: str, browser: Optional[str] = "Chrome") -> bool:
@@ -753,7 +820,7 @@ foreach ($root in $roots) {
         # reservation, falsely colliding with this workflow's existing tab.
         session_id = self._session_id()
 
-        def _connect(w: PlaywrightWorker):
+        def _connect_page(w: PlaywrightWorker):
             attached = None
             if w.browser is not None:
                 try:
@@ -762,11 +829,18 @@ foreach ($root in $roots) {
                 except Exception:
                     attached = None
             if attached is None:
-                errors = []
-                if preference == "Edge":
-                    attached = self._start_managed_browser(w, errors)
-                else:
-                    attached = self._start_managed_chrome_browser(w, errors)
+                # Two newly started workflow workers can connect at the same
+                # time. Serialize browser discovery/launch so they reuse one
+                # signed-in profile; page work remains concurrent.
+                with self._browser_launch_lock:
+                    if w.browser is not None and w.browser.is_connected():
+                        attached = w.browser
+                    else:
+                        errors = []
+                        if preference == "Edge":
+                            attached = self._start_managed_browser(w, errors)
+                        else:
+                            attached = self._start_managed_chrome_browser(w, errors)
 
             page = w.pages.get(session_id)
             target_parts = urlsplit(target)
@@ -786,11 +860,37 @@ foreach ($root in $roots) {
                     and canonical_gemini_session(owner) == canonical_gemini_session(session_id)
                 )
 
+            def same_url(left, right):
+                try:
+                    actual, expected = urlsplit(left or ""), urlsplit(right or "")
+                    if (actual.scheme, actual.netloc.lower()) != (expected.scheme, expected.netloc.lower()):
+                        return False
+                    if actual.netloc.lower() == "gemini.google.com":
+                        def chat_route(path):
+                            path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
+                            return path.rstrip("/") or "/"
+                        return chat_route(actual.path) == chat_route(expected.path)
+                    return (actual.path, actual.query) == (expected.path, expected.query)
+                except ValueError:
+                    return False
+
             # ``pages`` is retained for resumable runs, so it is not by itself
             # an activity registry.  Ignore reservations that have not made a
             # browser call recently; otherwise a completed/failed workflow
             # forces every later run to open a second copy of the same chat.
             active_after = time.monotonic() - 180.0
+            with self._session_state_lock:
+                active_other_targets = [
+                    (owner, owner_url)
+                    for owner, owner_url in self._session_targets.items()
+                    if owner != session_id
+                    and not same_gemini_workflow(owner)
+                    and owner_url
+                    and (
+                        self._session_active_calls.get(owner, 0) > 0
+                        or self._session_heartbeats.get(owner, 0.0) >= active_after
+                    )
+                ]
             assigned_by_other = {
                 item for sid, item in w.pages.items()
                 if sid != session_id
@@ -799,6 +899,14 @@ foreach ($root in $roots) {
                 and not item.is_closed()
                 and w.media_session_heartbeats.get(sid, 0.0) >= active_after
             }
+            assigned_by_other.update(
+                candidate
+                for context in attached.contexts
+                for candidate in context.pages
+                if candidate is not None
+                and not candidate.is_closed()
+                and any(same_url(candidate.url, owner_url) for _, owner_url in active_other_targets)
+            )
             def matches(candidate):
                 if candidate is None or candidate.is_closed():
                     return False
@@ -842,13 +950,21 @@ foreach ($root in $roots) {
             # both misleading in the UI and unsafe for prompt routing.
             active_matching_owner = next(
                 (
-                    sid for sid, candidate in w.pages.items()
-                    if sid != session_id
-                    and candidate in assigned_by_other
-                    and matches(candidate)
+                    sid for sid, owner_url in active_other_targets
+                    if is_gemini_target and same_url(target, owner_url)
                 ),
                 None,
             )
+            if active_matching_owner is None:
+                active_matching_owner = next(
+                    (
+                        sid for sid, candidate in w.pages.items()
+                        if sid != session_id
+                        and candidate in assigned_by_other
+                        and matches(candidate)
+                    ),
+                    None,
+                )
             if active_matching_owner is not None:
                 w.media_page_conflicts[session_id] = True
                 raise RuntimeError(
@@ -923,6 +1039,10 @@ foreach ($root in $roots) {
             w._connected = True
             page.bring_to_front()
             return True
+
+        def _connect(w: PlaywrightWorker):
+            with self._page_assignment_lock:
+                return _connect_page(w)
 
         return bool(self._execute(_connect, timeout=90.0))
 
