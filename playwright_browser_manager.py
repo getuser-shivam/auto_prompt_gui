@@ -1255,6 +1255,11 @@ foreach ($root in $roots) {
         return disabled_candidate if include_disabled else None
 
     @staticmethod
+    def _composer_text_key(value: str) -> str:
+        """Compare composer text while ignoring browser-normalized whitespace."""
+        return " ".join(str(value or "").replace("\u00a0", " ").split())
+
+    @staticmethod
     def _visible_composer_blocker(page) -> str:
         """Identify the environment-variable gate that disables Build input."""
         pattern = re.compile(r"enter your environment variable to continue", re.I)
@@ -1792,20 +1797,51 @@ foreach ($root in $roots) {
                 if line.strip()
             )
 
+            fill_error = None
             try:
-                # Playwright fill dispatches the right input events and handles
-                # Unicode/multiline prompts without clipboard or execCommand.
+                # Two active workflows can make Studio's app-builder editor
+                # briefly slow to acknowledge a fill even after it has accepted
+                # the whole prompt. Allow the editor time to settle; if Playwright
+                # still times out, read back the text before deciding whether the
+                # input failed. Never click Send based on a partial match.
                 progress["stage"] = "filling the chat composer"
-                inp.fill(prompt, timeout=5000)
-                progress["stage"] = "verifying the composer text"
-                try:
-                    actual = inp.input_value(timeout=2000)
-                except Exception:
-                    actual = inp.inner_text(timeout=1000)
+                inp.fill(prompt, timeout=12000)
             except Exception as exc:
-                raise RuntimeError(f"Could not fill the detected AI Studio prompt field: {exc}") from exc
-            if (actual or "").strip().replace("\r\n", "\n") != prompt.strip().replace("\r\n", "\n"):
+                fill_error = exc
+
+            progress["stage"] = "verifying the composer text"
+            try:
+                actual = inp.input_value(timeout=2000)
+            except Exception:
+                try:
+                    actual = inp.inner_text(timeout=2000)
+                except Exception:
+                    try:
+                        actual = inp.evaluate(
+                            "el => ('value' in el ? el.value : el.innerText || el.textContent || '')",
+                            timeout=2000,
+                        )
+                    except Exception as read_error:
+                        if fill_error is not None:
+                            raise RuntimeError(
+                                f"Could not fill or verify the detected AI Studio prompt field: {fill_error}"
+                            ) from read_error
+                        raise RuntimeError(
+                            f"Could not verify the detected AI Studio prompt field: {read_error}"
+                        ) from read_error
+
+            expected_key = self._composer_text_key(prompt)
+            actual_key = self._composer_text_key(actual)
+            if not expected_key or actual_key != expected_key:
+                if fill_error is not None:
+                    raise RuntimeError(
+                        f"Could not fill the detected AI Studio prompt field: {fill_error}"
+                    ) from fill_error
                 raise RuntimeError("Prompt verification failed: the AI Studio input does not contain the full text. Nothing was submitted.")
+            if fill_error is not None:
+                logger.warning(
+                    "AI Studio fill timed out after populating the composer; verified the full prompt and continuing to one Send click."
+                )
 
             if cancel_event and cancel_event.is_set():
                 return "cancelled"
@@ -1908,7 +1944,8 @@ foreach ($root in $roots) {
             logger.info("AI Studio accepted %s (%s characters)", submit_method, len(prompt))
             return f"Prompt submitted via Playwright DOM ({len(prompt)} characters)."
 
-        return self._execute(_send, timeout=25.0, progress=progress)
+        # Include time spent waiting behind another workflow's browser task.
+        return self._execute(_send, timeout=45.0, progress=progress)
 
     def stop_generation(self) -> bool:
         """Click AI Studio's visible generation-stop control, if one is present."""

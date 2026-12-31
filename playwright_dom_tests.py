@@ -115,6 +115,84 @@ class PlaywrightDomTests(unittest.TestCase):
             session.connect_managed_url(target, browser="Chrome")
         self.assertEqual(len(context.pages), 2, "a collision must not create another Gemini tab")
 
+    def test_send_prompt_verifies_text_after_fill_timeout_before_one_send(self):
+        prompt = "First line\n\nSecond line with Unicode: कालदृष्टि"
+
+        class FakeInput:
+            def __init__(self):
+                self.value = ""
+                self.fill_calls = 0
+
+            def fill(self, text, timeout=None):
+                self.fill_calls += 1
+                self.value = text
+                raise TimeoutError("simulated delayed editor acknowledgment")
+
+            def input_value(self, timeout=None):
+                raise RuntimeError("contenteditable has no input_value")
+
+            def inner_text(self, timeout=None):
+                return self.value.replace("\n\n", "\n\n") + "\n\n"
+
+        class FakeBody:
+            def __init__(self, page):
+                self.page = page
+
+            def inner_text(self, timeout=None):
+                return self.page.body
+
+        class FakePage:
+            url = "https://aistudio.google.com/apps/test-project"
+
+            def __init__(self):
+                self.body = "Previous completed response"
+
+            def locator(self, selector):
+                if selector == "body":
+                    return FakeBody(self)
+                raise AssertionError(f"Unexpected locator: {selector}")
+
+        class FakeSendButton:
+            def __init__(self, page, composer):
+                self.page = page
+                self.composer = composer
+                self.click_calls = 0
+
+            def click(self, timeout=None):
+                self.click_calls += 1
+                self.page.body += "\n" + self.composer.value
+                self.composer.value = ""
+
+        page = FakePage()
+        composer = FakeInput()
+        send_button = FakeSendButton(page, composer)
+        worker = SimpleNamespace(
+            active_page=page,
+            submission_state={},
+            usage_state={},
+        )
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._session_context = contextvars.ContextVar("verified_fill_timeout_test", default="test")
+        manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
+        manager._visible_chat_input = lambda _page: composer
+        manager._visible_send_button = lambda _page, _input: send_button
+        manager._inspect_page = lambda _page, baseline_body="", quick=False: {
+            "is_generating": False,
+            "is_finished": False,
+            "status_text": "",
+            "turn_header_count": 0,
+        }
+
+        result = manager.send_prompt(
+            prompt,
+            state={"connected": True, "is_ai_studio": True, "chat_ready": True},
+        )
+
+        self.assertIn("Prompt submitted via Playwright DOM", result)
+        self.assertEqual(composer.fill_calls, 1)
+        self.assertEqual(send_button.click_calls, 1)
+        self.assertEqual(worker.usage_state["test"]["submitted"], 1)
+
     def test_publish_matching_does_not_confuse_visit_with_republish(self):
         republish = re.compile(r"^republish(?:\s*&\s*test|\s+and\s+test)?$", re.I)
 
