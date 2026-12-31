@@ -554,12 +554,55 @@ class MediaWorkflow:
         try:
             if not re.search(r"/video/[\w-]+/edit(?:$|[?#])", page.url or ""):
                 return False
-            title = page.locator("#title-textarea #textbox").first
-            description = page.locator("#description-textarea #textbox").first
-            if title.count() == 0 or description.count() == 0:
+
+            def read_text(selectors, accessible_name, timeout):
+                """Read a Studio textbox across legacy IDs and current aria labels."""
+                candidates = []
+                for selector in selectors:
+                    try:
+                        candidates.append(page.locator(selector).first)
+                    except Exception:
+                        continue
+                try:
+                    candidates.append(
+                        page.get_by_role("textbox", name=re.compile(accessible_name, re.I)).first
+                    )
+                except Exception:
+                    pass
+                for candidate in candidates:
+                    try:
+                        if candidate.count() == 0:
+                            continue
+                        value = candidate.inner_text(timeout=timeout) or ""
+                        if not value:
+                            try:
+                                value = candidate.input_value(timeout=timeout) or ""
+                            except Exception:
+                                pass
+                        if value:
+                            return value
+                    except Exception:
+                        continue
+                return None
+
+            actual_title = read_text(
+                (
+                    "#title-textarea #textbox",
+                    '[role="textbox"][aria-label*="title" i]',
+                ),
+                r"title",
+                2000,
+            )
+            actual_description = read_text(
+                (
+                    "#description-textarea #textbox",
+                    '[role="textbox"][aria-label*="Tell viewers about your video" i]',
+                ),
+                r"description|tell viewers about your video",
+                3000,
+            )
+            if actual_title is None or actual_description is None:
                 return False
-            actual_title = title.inner_text(timeout=2000) or ""
-            actual_description = description.inner_text(timeout=3000) or ""
             key = lambda value: " ".join(str(value or "").replace("\u00a0", " ").split())
             if key(actual_title) != key(metadata.get("title")):
                 return False

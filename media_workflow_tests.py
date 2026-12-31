@@ -74,10 +74,15 @@ class MediaTests(unittest.TestCase):
         class Page:
             url = "https://studio.youtube.com/video/video123/edit"
 
-            def __init__(self, title, description, body, thumbnail=True):
+            def __init__(self, title, description, body, thumbnail=True, aria_fields=False):
+                title_selector = '[role="textbox"][aria-label*="title" i]' if aria_fields else "#title-textarea #textbox"
+                description_selector = (
+                    '[role="textbox"][aria-label*="Tell viewers about your video" i]'
+                    if aria_fields else "#description-textarea #textbox"
+                )
                 self.values = {
-                    "#title-textarea #textbox": Locator(title),
-                    "#description-textarea #textbox": Locator(description),
+                    title_selector: Locator(title),
+                    description_selector: Locator(description),
                     "body": Locator(body),
                     'button[aria-label*="uploaded thumbnail" i]': Locator(visible=thumbnail),
                     'button[aria-label*="thumbnail preview" i]': Locator(visible=False),
@@ -97,6 +102,13 @@ class MediaTests(unittest.TestCase):
             "Visibility\nPublic",
         )
         self.assertTrue(MediaWorkflow._saved_edit_page_matches(matching, metadata, "public"))
+        current_studio_dom = Page(
+            metadata["title"],
+            metadata["description"],
+            "Visibility\nPublic",
+            aria_fields=True,
+        )
+        self.assertTrue(MediaWorkflow._saved_edit_page_matches(current_studio_dom, metadata, "public"))
         self.assertFalse(MediaWorkflow._saved_edit_page_matches(
             Page(metadata["title"], metadata["description"], "Visibility\nPrivate"),
             metadata,
