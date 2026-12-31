@@ -534,6 +534,54 @@ class MediaTests(unittest.TestCase):
             upload_mock.assert_not_called()
             self.assertNotIn("auto_step", workflow.manifest)
 
+    def test_upload_connects_youtube_session_before_studio_action(self):
+        """A Gemini-routed final render must open its separate YouTube session."""
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow(
+                "step26-gemini-final", gemini=GEMINI, youtube=YOUTUBE,
+                output=folder, audience="not made for kids", visibility="public",
+            )
+            workflow.run_dir = Path(folder) / "run-1"
+            workflow.run_dir.mkdir()
+            video = workflow.run_dir / "video.mp4"
+            thumbnail = workflow.run_dir / "thumbnail.jpg"
+            video.write_bytes(b"test video package")
+            Image.new("RGB", (1280, 720), "navy").save(thumbnail, format="JPEG")
+            workflow.manifest = {
+                "video": str(video),
+                "thumbnail": str(thumbnail),
+                "metadata": {
+                    "title": "Test documentary",
+                    "description": "A link-free test description.",
+                    "tags": ["test"],
+                },
+                "thumbnail_source": "gemini-existing",
+            }
+            events = []
+
+            def connect(service):
+                events.append(("connect", service))
+
+            def call(_fn, timeout=90, service="gemini"):
+                events.append(("call", service))
+                return "saved"
+
+            with mock.patch.object(workflow, "connect", side_effect=connect), \
+                 mock.patch.object(workflow, "_call", side_effect=call), \
+                 mock.patch.object(workflow, "_adopt_saved_upload_by_identity", return_value=None), \
+                 mock.patch("media_workflow.verify_full_hd_video", return_value={
+                     "width": 1920, "height": 1080, "fps": 24.0, "duration_seconds": 60.0,
+                 }), \
+                 mock.patch.object(workflow, "_cleanup_uploaded_media"):
+                result = workflow._upload()
+
+            self.assertEqual(result, "YouTube Studio public save submitted. Check Studio for processing status.")
+            self.assertEqual(events, [("connect", "youtube"), ("call", "youtube")])
+            self.assertTrue(workflow.manifest["upload_saved"])
+            self.assertEqual(workflow.manifest["upload_visibility"], "public")
+
     def test_finish_video_prefers_named_gemini_thumbnail_over_video_poster(self):
         """A poster frame must never silently replace the generated title card."""
         with tempfile.TemporaryDirectory() as folder:

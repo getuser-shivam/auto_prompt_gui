@@ -3821,6 +3821,15 @@ class MediaWorkflow:
             upload_stage("saved", "YouTube Studio confirmed the upload save.")
             return page.url
         try:
+            # Step 26 can be authored as a Gemini render step. In that case
+            # execute_media_step() connects Gemini, then _finish_video()
+            # reaches this YouTube upload path after the video and metadata
+            # are ready. YouTube has its own workflow-scoped browser session,
+            # so it must be connected here before asking that session's worker
+            # to open the upload editor. Reconnecting an already attached
+            # session is safe and reuses its existing Studio tab.
+            if not getattr(self, "test_pages", None):
+                self.connect("youtube")
             url = self._call(upload, timeout=1200, service="youtube")
         except Exception as exc:
             upload_failed(exc)
