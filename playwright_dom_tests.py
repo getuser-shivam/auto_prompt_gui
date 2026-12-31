@@ -417,6 +417,7 @@ class PlaywrightDomTests(unittest.TestCase):
                 self.click_calls += 1
                 self.page.body += "\n" + self.composer.value
                 self.composer.value = ""
+                raise TimeoutError("simulated delayed Send acknowledgment after delivery")
 
         page = FakePage()
         composer = FakeInput()
@@ -446,6 +447,99 @@ class PlaywrightDomTests(unittest.TestCase):
         self.assertIn("Prompt submitted via Playwright DOM", result)
         self.assertEqual(composer.fill_calls, 1)
         self.assertEqual(send_button.click_calls, 1)
+        self.assertEqual(worker.usage_state["test"]["submitted"], 1)
+
+    def test_send_prompt_uses_guarded_dom_fallback_when_timed_out_click_did_not_send(self):
+        prompt = "The prompt must be sent once, even with a delayed Studio button."
+
+        class FakeInput:
+            def __init__(self):
+                self.value = ""
+
+            def fill(self, text, timeout=None):
+                self.value = text
+
+            def input_value(self, timeout=None):
+                return self.value
+
+            def inner_text(self, timeout=None):
+                return self.value
+
+        class FakeBody:
+            def __init__(self, page):
+                self.page = page
+
+            def inner_text(self, timeout=None):
+                return self.page.body
+
+        class FakePage:
+            url = "https://aistudio.google.com/apps/test-project"
+
+            def __init__(self):
+                self.body = "Previous completed response"
+
+            def locator(self, selector):
+                if selector == "body":
+                    return FakeBody(self)
+                raise AssertionError(f"Unexpected locator: {selector}")
+
+        class FakeSendButton:
+            def __init__(self, page, composer):
+                self.page = page
+                self.composer = composer
+                self.click_calls = 0
+                self.fallback_calls = 0
+
+            def click(self, timeout=None):
+                self.click_calls += 1
+                raise TimeoutError("simulated click did not reach the button")
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def evaluate(self, _script, timeout=None):
+                self.fallback_calls += 1
+                self.page.body += "\n" + self.composer.value
+                self.composer.value = ""
+
+        page = FakePage()
+        composer = FakeInput()
+        send_button = FakeSendButton(page, composer)
+        worker = SimpleNamespace(active_page=page, submission_state={}, usage_state={})
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._session_context = contextvars.ContextVar("guarded_send_fallback_test", default="test")
+        manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
+        manager._visible_chat_input = lambda _page: composer
+        manager._visible_send_button = lambda _page, _input: send_button
+        manager._inspect_page = lambda _page, baseline_body="", quick=False: {
+            "is_generating": False,
+            "is_finished": False,
+            "status_text": "",
+            "turn_header_count": 0,
+        }
+
+        fake_clock = [0.0]
+
+        def monotonic():
+            return fake_clock[0]
+
+        def advance(seconds):
+            fake_clock[0] += seconds
+
+        with patch("playwright_browser_manager.time.monotonic", side_effect=monotonic), patch(
+            "playwright_browser_manager.time.sleep", side_effect=advance
+        ):
+            result = manager.send_prompt(
+                prompt,
+                state={"connected": True, "is_ai_studio": True, "chat_ready": True},
+            )
+
+        self.assertIn("Prompt submitted", result)
+        self.assertEqual(send_button.click_calls, 1)
+        self.assertEqual(send_button.fallback_calls, 1)
         self.assertEqual(worker.usage_state["test"]["submitted"], 1)
 
     def test_publish_matching_does_not_confuse_visit_with_republish(self):

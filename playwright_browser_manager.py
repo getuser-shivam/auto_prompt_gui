@@ -2110,8 +2110,17 @@ foreach ($root in $roots) {
 
             if send_button is not None:
                 progress["stage"] = "submitting the prompt"
-                send_button.click(timeout=5000)
+                # Chromium can be slow to acknowledge a real button click when
+                # another workflow is active in the same browser. A Playwright
+                # timeout is not proof that the click was never dispatched, so
+                # record it and verify the page before considering a fallback.
+                send_click_error = None
                 submit_method = "Send button"
+                try:
+                    send_button.click(timeout=10000)
+                except Exception as exc:
+                    send_click_error = exc
+                    submit_method = "Send button (submission confirmed after click timeout)"
             else:
                 # AI Studio's app-builder prompt is a multiline textarea, where
                 # Enter inserts a newline instead of submitting. Do not alter the
@@ -2134,58 +2143,115 @@ foreach ($root in $roots) {
             # or an error to render.
             baseline_flat = " ".join(baseline_body.casefold().split())
             prompt_flat = " ".join(prompt.casefold().split())
+            def wait_for_acceptance(timeout_s: float) -> bool:
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    if cancel_event and cancel_event.is_set():
+                        return False
+                    try:
+                        body_now = page.locator("body").inner_text(timeout=500)
+                    except Exception:
+                        body_now = ""
+                    try:
+                        remaining_input = inp.input_value(timeout=500)
+                    except Exception:
+                        try:
+                            remaining_input = inp.inner_text(timeout=500)
+                        except Exception:
+                            remaining_input = ""
+                    body_flat = " ".join(body_now.casefold().split())
+                    composer_flat = " ".join((remaining_input or "").casefold().split())
+                    composer_prompt_count = int(bool(prompt_flat) and prompt_flat in composer_flat)
+                    prompt_increased = (
+                        bool(prompt_flat)
+                        and body_flat.count(prompt_flat)
+                        > baseline_flat.count(prompt_flat) + composer_prompt_count
+                    )
+                    state_now = self._inspect_page(page, quick=True)
+                    current_lines = Counter(
+                        " ".join(line.casefold().split())
+                        for line in body_now.splitlines()
+                        if line.strip()
+                    )
+                    has_error = any(
+                        current_lines[line] > baseline_lines[line]
+                        and re.search(
+                            r"quota|rate limit|resource[_\s-]*exhausted|try again later|failed to generate",
+                            line,
+                            re.I,
+                        )
+                        for line in current_lines
+                    )
+                    if (
+                        prompt_increased
+                        or state_now.get("is_generating")
+                        or has_error
+                        or (not (remaining_input or "").strip() and body_now != baseline_body)
+                    ):
+                        return True
+                    time.sleep(0.2)
+                return False
+
             accepted = False
             progress["stage"] = "confirming Studio accepted the prompt"
-            accept_deadline = time.monotonic() + 8.0
-            while time.monotonic() < accept_deadline:
-                if cancel_event and cancel_event.is_set():
-                    return "cancelled"
+            accepted = wait_for_acceptance(8.0)
+            if cancel_event and cancel_event.is_set():
+                return "cancelled"
+
+            fallback_attempted = False
+            if not accepted and send_click_error is not None:
+                # Only issue the one DOM fallback if the composer still holds
+                # this exact prompt and the page shows neither a new user turn
+                # nor active generation. This avoids resending a prompt whose
+                # first click succeeded but whose Playwright acknowledgment lagged.
                 try:
-                    body_now = page.locator("body").inner_text(timeout=500)
+                    current_body = page.locator("body").inner_text(timeout=1000)
                 except Exception:
-                    body_now = ""
+                    current_body = ""
                 try:
-                    remaining_input = inp.input_value(timeout=500)
+                    current_input = inp.input_value(timeout=750)
                 except Exception:
                     try:
-                        remaining_input = inp.inner_text(timeout=500)
+                        current_input = inp.inner_text(timeout=750)
                     except Exception:
-                        remaining_input = ""
-                body_flat = " ".join(body_now.casefold().split())
-                composer_flat = " ".join((remaining_input or "").casefold().split())
-                composer_prompt_count = int(bool(prompt_flat) and prompt_flat in composer_flat)
-                prompt_increased = (
+                        current_input = ""
+                current_state = self._inspect_page(page, quick=True)
+                current_body_flat = " ".join(current_body.casefold().split())
+                prompt_in_history = (
                     bool(prompt_flat)
-                    and body_flat.count(prompt_flat)
-                    > baseline_flat.count(prompt_flat) + composer_prompt_count
+                    and current_body_flat.count(prompt_flat) > baseline_flat.count(prompt_flat)
                 )
-                state_now = self._inspect_page(page, quick=True)
-                current_lines = Counter(
-                    " ".join(line.casefold().split())
-                    for line in body_now.splitlines()
-                    if line.strip()
-                )
-                has_error = any(
-                    current_lines[line] > baseline_lines[line]
-                    and re.search(
-                        r"quota|rate limit|resource[_\s-]*exhausted|try again later|failed to generate",
-                        line,
-                        re.I,
-                    )
-                    for line in current_lines
-                )
+                prompt_still_in_composer = self._composer_text_key(current_input) == expected_key
                 if (
-                    prompt_increased
-                    or state_now.get("is_generating")
-                    or has_error
-                    or (not (remaining_input or "").strip() and body_now != baseline_body)
+                    prompt_still_in_composer
+                    and not prompt_in_history
+                    and not current_state.get("is_generating")
                 ):
-                    accepted = True
-                    break
-                time.sleep(0.2)
+                    try:
+                        if send_button.is_visible(timeout=500) and send_button.is_enabled(timeout=500):
+                            fallback_attempted = True
+                            send_button.evaluate("element => element.click()", timeout=1500)
+                            submit_method = "verified DOM fallback after delayed Send click"
+                            accepted = wait_for_acceptance(8.0)
+                    except Exception as fallback_error:
+                        logger.warning(
+                            "AI Studio Send click timed out and the verified DOM fallback failed: %s",
+                            fallback_error,
+                        )
 
             if not accepted:
                 w.submission_state.pop(session_id, None)
+                if send_button is not None and send_click_error is not None:
+                    fallback_detail = (
+                        "The guarded DOM retry did not confirm delivery. "
+                        if fallback_attempted else
+                        "The page state did not make a retry safe. "
+                    )
+                    raise RuntimeError(
+                        "AI Studio did not confirm the Send action after a click error. "
+                        f"{fallback_detail}The prompt was not counted as complete; inspect the "
+                        "composer and chat before resuming to avoid a duplicate submission."
+                    ) from send_click_error
                 raise RuntimeError(
                     "AI Studio did not confirm the prompt submission. The input stayed in place, "
                     "so the step was not counted or retried automatically."
