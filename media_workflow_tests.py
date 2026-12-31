@@ -9,6 +9,7 @@ from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
+from auto_prompt_gui import AutoPromptGUI
 from media_workflow import MediaWorkflow, channel_id, infer_media_step, media_url, parse_metadata
 from workflow_engine import Workflow, WorkflowEngine, WorkflowStep
 
@@ -471,6 +472,44 @@ class MediaTests(unittest.TestCase):
             "local_cleanup": {"removed": ["video.mp4", "thumbnail.jpg"]},
         }
         self.assertEqual(workflow._upload(), "https://studio.youtube.com/video/test-id/edit")
+
+    def test_saved_upload_checkpoint_allows_final_export_step_to_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            run_id = "run-final-export"
+            run_dir = output / run_id
+            run_dir.mkdir()
+            final_prompt = (
+                "Step 26: Export the final documentary – render highest available, "
+                "then upload the verified video and thumbnail."
+            )
+            manifest = {
+                "auto_step": {"prompt": final_prompt, "kind": "video"},
+                "upload_saved": True,
+            }
+            (run_dir / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+            )
+            (output / "latest.json").write_text(
+                json.dumps({"run": run_id}), encoding="utf-8"
+            )
+            steps = [WorkflowStep(f"Step {index + 1}", f"Prompt {index + 1}") for index in range(25)]
+            steps.append(WorkflowStep("Step 26", final_prompt))
+            workflow = Workflow("Gemini Single Video Test", steps=steps)
+            app = AutoPromptGUI.__new__(AutoPromptGUI)
+            app._workflow_target_settings = {
+                workflow.name: {"media_output": str(output)}
+            }
+
+            self.assertEqual(infer_media_step(final_prompt), "video")
+            self.assertTrue(app._media_checkpoint_matches_step(workflow, workflow.name, 25))
+            self.assertFalse(app._media_checkpoint_matches_step(workflow, workflow.name, 24))
+
+            manifest["auto_step"]["prompt"] = "a different final export prompt"
+            (run_dir / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+            )
+            self.assertFalse(app._media_checkpoint_matches_step(workflow, workflow.name, 25))
 
     def test_upload_identity_binds_video_thumbnail_and_metadata(self):
         from PIL import Image

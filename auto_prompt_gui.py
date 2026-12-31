@@ -2263,7 +2263,16 @@ class AutoPromptGUI:
                 # but before the workflow engine records Step 26 complete.
                 # Resume that upload step as an idempotent confirmation; do
                 # not discard the checkpoint and adopt a different package.
-                return infer_media_step(step_prompt) == "upload" and (not prompt or prompt == step_prompt)
+                # Final export prompts are classified as video-generation by
+                # infer_media_step, even though MediaWorkflow performs upload
+                # as their terminal action. The saved manifest and exact prompt
+                # signature are the authoritative evidence here.
+                enabled_indexes = [
+                    index for index, step in enumerate(workflow.steps) if step.enabled
+                ]
+                if not enabled_indexes or step_index != enabled_indexes[-1]:
+                    return False
+                return not prompt or prompt == step_prompt
             if not prompt:
                 return True
             return prompt == step_prompt
