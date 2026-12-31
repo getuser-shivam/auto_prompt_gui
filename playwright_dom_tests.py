@@ -822,8 +822,8 @@ class PlaywrightDomTests(unittest.TestCase):
             try:
                 page = browser.new_page()
                 page.set_content('''
-                    <button id="model" role="combobox" aria-label="Model"
-                            onclick="document.querySelector('.cdk-overlay-pane').hidden = false">Gemini 3.8 Flash</button>
+                    <button id="model" role="combobox" aria-label="Model" aria-expanded="false"
+                            onclick="document.querySelector('.cdk-overlay-pane').hidden = false; this.setAttribute('aria-expanded', 'true')">Gemini 3.8 Flash</button>
                     <div class="cdk-overlay-pane" hidden>
                       <button aria-selected="true" onclick="selectModel(this)">Gemini 3.8 Flash</button>
                       <button aria-selected="false" onclick="selectModel(this)">Gemini 3.1 Flash Lite</button>
@@ -833,6 +833,7 @@ class PlaywrightDomTests(unittest.TestCase):
                         document.querySelectorAll('.cdk-overlay-pane button').forEach(item => item.setAttribute('aria-selected', 'false'));
                         option.setAttribute('aria-selected', 'true');
                         document.getElementById('model').innerText = option.innerText;
+                        document.getElementById('model').setAttribute('aria-expanded', 'false');
                         document.querySelector('.cdk-overlay-pane').hidden = true;
                       }
                     </script>
@@ -848,6 +849,76 @@ class PlaywrightDomTests(unittest.TestCase):
                 self.assertEqual(worker.usage_state["portfolio"]["last_model"], "gemini 3.1 flash lite")
             finally:
                 browser.close()
+
+    def test_model_picker_timeout_waits_for_delayed_effect_before_retrying(self):
+        class DelayedControl:
+            def __init__(self):
+                self.click_calls = 0
+                self.dom_click_calls = 0
+                self.effect_at = None
+
+            def click(self, timeout=None):
+                self.click_calls += 1
+                self.effect_at = time.monotonic() + 0.12
+                raise TimeoutError("simulated slow click acknowledgment")
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def evaluate(self, _script, timeout=None):
+                self.dom_click_calls += 1
+
+        control = DelayedControl()
+        effect = lambda: control.effect_at is not None and time.monotonic() >= control.effect_at
+
+        self.assertTrue(
+            PlaywrightBrowserManager._click_and_verify_control(
+                control,
+                effect,
+                click_timeout_ms=100,
+                settle_timeout_s=0.5,
+                fallback_timeout_s=0.5,
+            )
+        )
+        self.assertEqual(control.click_calls, 1)
+        self.assertEqual(control.dom_click_calls, 0)
+
+    def test_model_picker_timeout_uses_one_verified_dom_fallback(self):
+        class FallbackControl:
+            def __init__(self):
+                self.click_calls = 0
+                self.dom_click_calls = 0
+                self.changed = False
+
+            def click(self, timeout=None):
+                self.click_calls += 1
+                raise TimeoutError("simulated blocked actionability wait")
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def evaluate(self, _script, timeout=None):
+                self.dom_click_calls += 1
+                self.changed = True
+
+        control = FallbackControl()
+        self.assertTrue(
+            PlaywrightBrowserManager._click_and_verify_control(
+                control,
+                lambda: control.changed,
+                click_timeout_ms=100,
+                settle_timeout_s=0.1,
+                fallback_timeout_s=0.3,
+            )
+        )
+        self.assertEqual(control.click_calls, 1)
+        self.assertEqual(control.dom_click_calls, 1)
 
     def test_quota_rotation_failure_explains_that_prompt_was_not_retried(self):
         worker = SimpleNamespace(submission_state={
@@ -891,8 +962,8 @@ class PlaywrightDomTests(unittest.TestCase):
             try:
                 page = browser.new_page()
                 page.set_content('''
-                    <button id="model" role="combobox" aria-label="Model"
-                            onclick="document.getElementById('options').hidden = false">Gemini Flash Latest</button>
+                    <button id="model" role="combobox" aria-label="Model" aria-expanded="false"
+                            onclick="document.getElementById('options').hidden = false; this.setAttribute('aria-expanded', 'true')">Gemini Flash Latest</button>
                     <div id="options" hidden>
                       <div role="option" aria-selected="true" onclick="selectModel(this)">Gemini Flash Latest</div>
                       <div role="option" aria-selected="false" onclick="selectModel(this)">Gemini 3.8 Flash</div>
@@ -903,6 +974,7 @@ class PlaywrightDomTests(unittest.TestCase):
                         document.querySelectorAll('[role="option"]').forEach(item => item.setAttribute('aria-selected', 'false'));
                         option.setAttribute('aria-selected', 'true');
                         document.getElementById('model').innerText = option.innerText;
+                        document.getElementById('model').setAttribute('aria-expanded', 'false');
                       }
                     </script>
                 ''')

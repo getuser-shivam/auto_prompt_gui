@@ -168,6 +168,7 @@ def _normalize_youtube_tags(tags, max_chars=450):
 def parse_metadata(text):
     """Read a JSON object from a Gemini response or a local metadata file."""
     decoder = json.JSONDecoder()
+    text = text or ""
     for match in re.finditer(r"\{", text or ""):
         try:
             obj, _ = decoder.raw_decode(text[match.start():])
@@ -181,6 +182,65 @@ def parse_metadata(text):
             if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
                 raise ValueError("Metadata tags must be a list of strings.")
             return {"title": title, "description": description, "tags": _normalize_youtube_tags(tags)}
+
+    # Gemini occasionally returns an almost-valid JSON object with unescaped
+    # double quotes in the description (for example, a quoted channel slogan).
+    # Recover only the three explicit fields and use the next known field as a
+    # boundary, so quotes inside the description do not truncate it.
+    def delimited_json_string(name, next_name):
+        start = re.search(r'"' + re.escape(name) + r'"\s*:\s*"', text)
+        if not start:
+            return None
+        end = re.search(r'"\s*,\s*"' + re.escape(next_name) + r'"\s*:', text[start.end():])
+        if not end:
+            return None
+        raw = text[start.end():start.end() + end.start()]
+        escaped = []
+        index = 0
+        while index < len(raw):
+            char = raw[index]
+            if char == "\\":
+                if index + 1 < len(raw) and raw[index + 1] in '"\\/bfnrtu':
+                    escaped.extend((char, raw[index + 1]))
+                else:
+                    escaped.append("\\\\")
+                    if index + 1 < len(raw):
+                        escaped.append(raw[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                escaped.append('\\"')
+            elif char == "\n":
+                escaped.append("\\n")
+            elif char == "\r":
+                escaped.append("\\r")
+            elif char == "\t":
+                escaped.append("\\t")
+            else:
+                escaped.append(char)
+            index += 1
+        try:
+            return json.loads('"' + "".join(escaped) + '"')
+        except ValueError:
+            return None
+
+    relaxed_title = delimited_json_string("title", "description")
+    relaxed_description = delimited_json_string("description", "tags")
+    tags_field = re.search(r'"tags"\s*:\s*', text)
+    if relaxed_title is not None and relaxed_description is not None and tags_field:
+        try:
+            relaxed_tags, _ = decoder.raw_decode(text[tags_field.end():])
+        except ValueError:
+            relaxed_tags = None
+        if isinstance(relaxed_tags, list) and all(isinstance(tag, str) for tag in relaxed_tags):
+            title, description = relaxed_title.strip(), relaxed_description.strip()
+            if not title or len(title) > 100 or not description or len(description) > 5000:
+                raise ValueError("Metadata requires a title of 1–100 characters and a description of 1–5000 characters.")
+            return {
+                "title": title,
+                "description": description,
+                "tags": _normalize_youtube_tags(relaxed_tags),
+            }
 
     # Gemini's structured-response renderer sometimes turns a JSON block into
     # a tree view in the accessible text ("Copy path", then ``title: "..."``

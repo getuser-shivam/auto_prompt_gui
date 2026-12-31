@@ -32,6 +32,18 @@ class LocalMediaWorkflow(MediaWorkflow):
 
 
 class MediaTests(unittest.TestCase):
+    def test_parse_metadata_recovers_unescaped_quotes_in_description(self):
+        malformed_gemini_json = (
+            'Gemini said\n{"title":"Exoplanets: 51 Pegasi b",'
+            '"description":"A Hindi documentary about the \\"Hot Jupiter\\" '
+            'discovery. The channel slogan is "हर रहस्य की एक कहानी।"\\n\\n'
+            'No external links.","tags":["Exoplanets","51 Pegasi b"]}'
+        )
+        recovered = parse_metadata(malformed_gemini_json)
+        self.assertEqual(recovered["title"], "Exoplanets: 51 Pegasi b")
+        self.assertIn('slogan is "हर रहस्य की एक कहानी।"', recovered["description"])
+        self.assertEqual(recovered["tags"], ["Exoplanets", "51 Pegasi b"])
+
     def test_saved_private_draft_is_ready_for_metadata(self):
         self.assertTrue(MediaWorkflow._studio_editor_ready(
             "Saved as private\nChecks complete. No issues found.",

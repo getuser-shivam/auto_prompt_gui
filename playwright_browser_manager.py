@@ -1416,6 +1416,53 @@ foreach ($root in $roots) {
         return None, ""
 
     @staticmethod
+    def _click_and_verify_control(control, effect, *, click_timeout_ms=1200,
+                                  settle_timeout_s=2.0, fallback_timeout_s=2.0):
+        """Click one model-picker control, then verify its expected UI effect.
+
+        AI Studio can finish a click after Playwright's actionability wait has
+        timed out, especially while another workflow is using a separate tab
+        in the same Chromium process.  Observe the intended effect before
+        trying a DOM click so a delayed first click is never duplicated.
+        """
+        def effect_visible(timeout_s):
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    if effect():
+                        return True
+                except Exception:
+                    pass
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.08)
+
+        try:
+            control.click(timeout=max(100, int(click_timeout_ms)))
+        except Exception as click_error:
+            # A timed-out Playwright click may already have reached the page.
+            if effect_visible(settle_timeout_s):
+                return True
+
+            fallback_error = None
+            try:
+                if control.is_visible(timeout=200) and control.is_enabled(timeout=200):
+                    control.evaluate("element => element.click()", timeout=800)
+            except Exception as exc:
+                fallback_error = exc
+            if effect_visible(fallback_timeout_s):
+                return True
+            if fallback_error is not None:
+                raise RuntimeError(
+                    f"The control click timed out and its DOM fallback failed: {fallback_error}"
+                ) from fallback_error
+            raise click_error
+
+        if not effect_visible(settle_timeout_s):
+            raise TimeoutError("The model-picker click returned without the expected UI change.")
+        return True
+
+    @staticmethod
     def _visible_send_button(page, input_locator, *, require_enabled: bool = True):
         """Find the visible Send control; submission requires it enabled, status does not."""
         try:
@@ -2559,7 +2606,7 @@ foreach ($root in $roots) {
             rotation_errors = {}
             self._model_rotation_errors = rotation_errors
         rotation_errors[session_id] = ""
-        deadline = time.monotonic() + 17.0
+        deadline = time.monotonic() + 35.0
 
         def fail(reason: str) -> bool:
             rotation_errors[session_id] = reason
@@ -2588,15 +2635,13 @@ foreach ($root in $roots) {
                 return min(cap, left)
 
             def click(control, effect):
-                try:
-                    control.click(timeout=remaining_ms(1200))
-                except Exception:
-                    # A background Chromium tab can throttle layout stability
-                    # checks. Activate the same visible, enabled DOM control.
-                    if not effect():
-                        if not control.is_visible() or not control.is_enabled(timeout=remaining_ms(200)):
-                            raise
-                        control.evaluate("control => control.click()", timeout=remaining_ms(1000))
+                return self._click_and_verify_control(
+                    control,
+                    effect,
+                    click_timeout_ms=remaining_ms(1000),
+                    settle_timeout_s=2.5,
+                    fallback_timeout_s=2.0,
+                )
 
             try:
                 model_dropdown, before = self._visible_model_selector(page)
@@ -2767,7 +2812,7 @@ foreach ($root in $roots) {
         if not self.is_connected():
             return fail("the Playwright connection to AI Studio is not active")
         try:
-            return bool(self._execute(_rotate, timeout=18.0))
+            return bool(self._execute(_rotate, timeout=38.0))
         except Exception as exc:
             logger.error("Could not switch the AI Studio model: %s", exc)
             return fail(f"the browser DOM did not respond to the model-switch check ({exc})")
