@@ -51,6 +51,67 @@ class MediaTests(unittest.TestCase):
             transfer_active=True,
             progress=True,
         ))
+
+    def test_saved_video_reconciliation_requires_exact_details_visibility_and_thumbnail(self):
+        class Locator:
+            def __init__(self, value="", visible=True):
+                self.value = value
+                self.visible = visible
+
+            def count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            def inner_text(self, timeout=None):
+                return self.value
+
+            def is_visible(self, timeout=None):
+                return self.visible
+
+        class Page:
+            url = "https://studio.youtube.com/video/video123/edit"
+
+            def __init__(self, title, description, body, thumbnail=True):
+                self.values = {
+                    "#title-textarea #textbox": Locator(title),
+                    "#description-textarea #textbox": Locator(description),
+                    "body": Locator(body),
+                    'button[aria-label*="uploaded thumbnail" i]': Locator(visible=thumbnail),
+                    'button[aria-label*="thumbnail preview" i]': Locator(visible=False),
+                    "#preview-button": Locator(visible=False),
+                }
+
+            def locator(self, selector):
+                return self.values[selector]
+
+        metadata = {
+            "title": "Pulsars: अंतरिक्ष के रहस्यमयी लाइटहाउस",
+            "description": "First paragraph\n\nSecond paragraph",
+        }
+        matching = Page(
+            metadata["title"],
+            "First paragraph\nSecond paragraph",
+            "Visibility\nPublic",
+        )
+        self.assertTrue(MediaWorkflow._saved_edit_page_matches(matching, metadata, "public"))
+        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
+            Page(metadata["title"], metadata["description"], "Visibility\nPrivate"),
+            metadata,
+            "public",
+        ))
+        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
+            Page(metadata["title"], "Different description", "Visibility\nPublic"),
+            metadata,
+            "public",
+        ))
+        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
+            Page(metadata["title"], metadata["description"], "Visibility\nPublic", thumbnail=False),
+            metadata,
+            "public",
+        ))
         self.assertFalse(MediaWorkflow._studio_editor_ready(
             "Uploading 42%\nSaved as private",
             title_ready=True,

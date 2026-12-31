@@ -1353,6 +1353,22 @@ foreach ($root in $roots) {
     # ═══════════════════════════════════════════════════
 
     @staticmethod
+    def _chat_input_is_editable(locator) -> bool:
+        """Avoid Playwright's role-based editable guess for non-editable divs."""
+        try:
+            if bool(locator.evaluate("el => Boolean(el.isContentEditable)", timeout=250)):
+                return True
+            contenteditable = locator.get_attribute("contenteditable", timeout=250)
+            if contenteditable is not None:
+                return False
+        except Exception:
+            pass
+        try:
+            return bool(locator.is_editable(timeout=250))
+        except Exception:
+            return True
+
+    @staticmethod
     def _visible_chat_input(page, *, include_disabled: bool = False):
         """Find the visible Studio composer, optionally returning it while disabled.
 
@@ -1362,6 +1378,28 @@ foreach ($root in $roots) {
         input.
         """
         disabled_candidate = None
+
+        def candidates(locator):
+            """Enumerate matching controls so a stale first match cannot mask the live one."""
+            try:
+                found = locator.all()
+                if found:
+                    yield from found
+                    return
+            except Exception:
+                pass
+            try:
+                count = locator.count()
+                if count:
+                    for index in range(min(count, 12)):
+                        yield locator.nth(index)
+                    return
+            except Exception:
+                pass
+            try:
+                yield locator.first
+            except Exception:
+                yield locator
 
         def consider(locator):
             nonlocal disabled_candidate
@@ -1373,7 +1411,16 @@ foreach ($root in $roots) {
                 except Exception:
                     enabled = True
                 if enabled:
-                    return locator
+                    # AI Studio may briefly leave a visible, enabled role
+                    # textbox mounted while its contenteditable editor is
+                    # transitioning.  ``fill`` then waits on that stale node
+                    # for several seconds even though the replacement composer
+                    # is already present later in the DOM.  Skip a visible but
+                    # non-editable duplicate so the selector fallback can find
+                    # the actual composer.
+                    editable = PlaywrightBrowserManager._chat_input_is_editable(locator)
+                    if editable:
+                        return locator
                 if include_disabled and disabled_candidate is None:
                     disabled_candidate = locator
             except Exception:
@@ -1386,10 +1433,11 @@ foreach ($root in $roots) {
         try:
             semantic = page.get_by_role(
                 "textbox", name=re.compile(r"make changes|ask for anything", re.I)
-            ).first
-            found = consider(semantic)
-            if found is not None:
-                return found
+            )
+            for candidate in candidates(semantic):
+                found = consider(candidate)
+                if found is not None:
+                    return found
         except Exception:
             pass
 
@@ -1407,10 +1455,10 @@ foreach ($root in $roots) {
             '[contenteditable="true"][placeholder*="Make changes" i]',
         ):
             try:
-                locator = page.locator(selector).first
-                found = consider(locator)
-                if found is not None:
-                    return found
+                for candidate in candidates(page.locator(selector)):
+                    found = consider(candidate)
+                    if found is not None:
+                        return found
             except Exception:
                 continue
 
@@ -1418,8 +1466,12 @@ foreach ($root in $roots) {
             # AI Studio app builder (project edit view)
             '[contenteditable="true"][aria-label*="Make changes" i]',
             '[contenteditable="true"][aria-label*="ask for anything" i]',
+            '[contenteditable="plaintext-only"][aria-label*="Make changes" i]',
+            '[contenteditable="plaintext-only"][aria-label*="ask for anything" i]',
             '[contenteditable="true"][placeholder*="Make changes" i]',
             '[contenteditable="true"][placeholder*="ask for anything" i]',
+            '[contenteditable="plaintext-only"][placeholder*="Make changes" i]',
+            '[contenteditable="plaintext-only"][placeholder*="ask for anything" i]',
             'ms-prompt-input [contenteditable="true"]',
             'ms-autosize-textarea [contenteditable="true"]',
             'ms-prompt-input textarea',
@@ -1435,10 +1487,10 @@ foreach ($root in $roots) {
         )
         for selector in selectors:
             try:
-                locator = page.locator(selector).first
-                found = consider(locator)
-                if found is not None:
-                    return found
+                for candidate in candidates(page.locator(selector)):
+                    found = consider(candidate)
+                    if found is not None:
+                        return found
             except Exception:
                 continue
 
@@ -1463,6 +1515,56 @@ foreach ($root in $roots) {
     def _composer_text_key(value: str) -> str:
         """Compare composer text while ignoring browser-normalized whitespace."""
         return " ".join(str(value or "").replace("\u00a0", " ").split())
+
+    def _fill_chat_composer(self, page, prompt: str, *, timeout: float = 15.0):
+        """Fill and verify the currently editable AI Studio composer.
+
+        Studio can replace its contenteditable node while another workflow is
+        active.  A locator that was visible when discovered may become stale or
+        non-editable before Playwright's fill action runs. Re-discover the live
+        composer and retry the *fill only* for a short bounded period; the Send
+        action remains a separate, single verified action in ``send_prompt``.
+        """
+        expected = self._composer_text_key(prompt)
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        last_error = None
+        while time.monotonic() < deadline:
+            locator = self._visible_chat_input(page)
+            if locator is None:
+                time.sleep(0.2)
+                continue
+            try:
+                locator.wait_for(state="visible", timeout=700)
+                if not locator.is_enabled(timeout=300) or not self._chat_input_is_editable(locator):
+                    time.sleep(0.2)
+                    continue
+                remaining_ms = max(500, min(3500, int((deadline - time.monotonic()) * 1000)))
+                try:
+                    locator.fill(prompt, timeout=remaining_ms)
+                except Exception as exc:
+                    last_error = exc
+
+                try:
+                    actual = locator.input_value(timeout=500)
+                except Exception:
+                    try:
+                        actual = locator.inner_text(timeout=500)
+                    except Exception:
+                        actual = locator.evaluate(
+                            "el => ('value' in el ? el.value : el.innerText || el.textContent || '')",
+                            timeout=500,
+                        )
+                if expected and self._composer_text_key(actual) == expected:
+                    return locator
+            except Exception as exc:
+                last_error = exc
+            time.sleep(0.2)
+
+        detail = f": {last_error}" if last_error is not None else ""
+        raise RuntimeError(
+            "Could not fill and verify the live AI Studio prompt field before the composer changed"
+            f"{detail}"
+        ) from last_error
 
     @staticmethod
     def _visible_composer_blocker(page) -> str:
@@ -2049,51 +2151,9 @@ foreach ($root in $roots) {
                 if line.strip()
             )
 
-            fill_error = None
-            try:
-                # Two active workflows can make Studio's app-builder editor
-                # briefly slow to acknowledge a fill even after it has accepted
-                # the whole prompt. Allow the editor time to settle; if Playwright
-                # still times out, read back the text before deciding whether the
-                # input failed. Never click Send based on a partial match.
-                progress["stage"] = "filling the chat composer"
-                inp.fill(prompt, timeout=12000)
-            except Exception as exc:
-                fill_error = exc
-
-            progress["stage"] = "verifying the composer text"
-            try:
-                actual = inp.input_value(timeout=2000)
-            except Exception:
-                try:
-                    actual = inp.inner_text(timeout=2000)
-                except Exception:
-                    try:
-                        actual = inp.evaluate(
-                            "el => ('value' in el ? el.value : el.innerText || el.textContent || '')",
-                            timeout=2000,
-                        )
-                    except Exception as read_error:
-                        if fill_error is not None:
-                            raise RuntimeError(
-                                f"Could not fill or verify the detected AI Studio prompt field: {fill_error}"
-                            ) from read_error
-                        raise RuntimeError(
-                            f"Could not verify the detected AI Studio prompt field: {read_error}"
-                        ) from read_error
-
+            progress["stage"] = "filling and verifying the live chat composer"
+            inp = self._fill_chat_composer(page, prompt, timeout=15.0)
             expected_key = self._composer_text_key(prompt)
-            actual_key = self._composer_text_key(actual)
-            if not expected_key or actual_key != expected_key:
-                if fill_error is not None:
-                    raise RuntimeError(
-                        f"Could not fill the detected AI Studio prompt field: {fill_error}"
-                    ) from fill_error
-                raise RuntimeError("Prompt verification failed: the AI Studio input does not contain the full text. Nothing was submitted.")
-            if fill_error is not None:
-                logger.warning(
-                    "AI Studio fill timed out after populating the composer; verified the full prompt and continuing to one Send click."
-                )
 
             if cancel_event and cancel_event.is_set():
                 return "cancelled"

@@ -378,6 +378,15 @@ class PlaywrightDomTests(unittest.TestCase):
                 self.value = ""
                 self.fill_calls = 0
 
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def is_editable(self, timeout=None):
+                return True
+
             def fill(self, text, timeout=None):
                 self.fill_calls += 1
                 self.value = text
@@ -449,12 +458,68 @@ class PlaywrightDomTests(unittest.TestCase):
         self.assertEqual(send_button.click_calls, 1)
         self.assertEqual(worker.usage_state["test"]["submitted"], 1)
 
+    def test_chat_input_skips_visible_noneditable_duplicate(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''
+                    <div role="textbox" aria-label="Make changes, ask for anything"
+                         contenteditable="false">stale composer</div>
+                    <div role="textbox" aria-label="Make changes, ask for anything"
+                         contenteditable="plaintext-only"></div>
+                ''')
+                input_box = PlaywrightBrowserManager._visible_chat_input(page)
+                self.assertIsNotNone(input_box)
+                self.assertTrue(input_box.is_editable())
+                input_box.fill("current prompt")
+                self.assertEqual(input_box.inner_text(), "current prompt")
+            finally:
+                browser.close()
+
+    def test_chat_composer_waits_for_replaced_editor_to_become_editable(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''
+                    <div role="textbox" aria-label="Make changes, ask for anything"
+                         contenteditable="false">loading</div>
+                    <script>
+                      setTimeout(() => {
+                        const old = document.querySelector('[role="textbox"]');
+                        const live = document.createElement('div');
+                        live.setAttribute('role', 'textbox');
+                        live.setAttribute('aria-label', 'Make changes, ask for anything');
+                        live.setAttribute('contenteditable', 'plaintext-only');
+                        old.replaceWith(live);
+                      }, 350);
+                    </script>
+                ''')
+                worker = SimpleNamespace(active_page=page)
+                manager = object.__new__(PlaywrightBrowserManager)
+                manager._session_context = contextvars.ContextVar("live_composer_retry_test", default="test")
+                manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
+                composer = manager._fill_chat_composer(page, "waited prompt", timeout=3.0)
+                self.assertEqual(composer.inner_text(), "waited prompt")
+            finally:
+                browser.close()
+
     def test_send_prompt_uses_guarded_dom_fallback_when_timed_out_click_did_not_send(self):
         prompt = "The prompt must be sent once, even with a delayed Studio button."
 
         class FakeInput:
             def __init__(self):
                 self.value = ""
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def is_enabled(self, timeout=None):
+                return True
+
+            def is_editable(self, timeout=None):
+                return True
 
             def fill(self, text, timeout=None):
                 self.value = text
