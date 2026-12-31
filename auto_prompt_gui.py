@@ -2418,7 +2418,10 @@ class AutoPromptGUI:
                         raise RuntimeError(f"The browser engine could not load. {_studio_import_error}")
                     pw = get_playwright_manager(bridge.browser_session_id)
                     if not pw.is_connected():
-                        pw.connect_cdp(create_if_missing=False, url=bridge.configured_browser_url or None)
+                        if not pw.connect_cdp(create_if_missing=False, url=bridge.configured_browser_url or None):
+                            connection_error = pw.get_connection_error()
+                            if connection_error:
+                                raise RuntimeError(connection_error)
                     state = self._studio_chat_status(pw, bridge.configured_browser_url)
                     if state.get("wrong_target"):
                         issue = "Click Connect / Open Studio to open the URL saved for this workflow."

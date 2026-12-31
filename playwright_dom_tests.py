@@ -65,41 +65,48 @@ class PlaywrightDomTests(unittest.TestCase):
         manager._session_context = contextvars.ContextVar("parallel_workflow_test", default="default")
 
         slow_started = threading.Event()
-        fast_finished = threading.Event()
-        slow_finished = threading.Event()
-        result = {}
+        def send_for(session_id, page, *, delay=0.0):
+            def send(_prompt):
+                token = manager._session_context.set(session_id)
+                try:
+                    def operation(worker):
+                        self.assertIs(worker.active_page, page)
+                        if session_id == slow_id:
+                            slow_started.set()
+                        time.sleep(delay)
+                        return worker.active_page.url
 
-        def run_slow():
-            manager._session_context.set(slow_id)
+                    return manager._execute(operation, timeout=2.0)
+                finally:
+                    manager._session_context.reset(token)
 
-            def operation(worker):
-                self.assertIs(worker.active_page, slow_page)
-                slow_started.set()
-                time.sleep(0.3)
-                return worker.active_page.url
+            return send
 
-            result["slow"] = manager._execute(operation)
-            slow_finished.set()
+        slow_engine = WorkflowEngine()
+        fast_engine = WorkflowEngine()
+        slow_engine.send_and_wait_fn = send_for(slow_id, slow_page, delay=0.5)
+        fast_engine.send_and_wait_fn = send_for(fast_id, fast_page)
+        slow_workflow = Workflow("slow", steps=[WorkflowStep("slow", "slow prompt", delay_after=0)])
+        fast_workflow = Workflow("fast", steps=[WorkflowStep("fast", "fast prompt", delay_after=0)])
 
-        def run_fast():
-            manager._session_context.set(fast_id)
-            self.assertTrue(slow_started.wait(1.0))
-            result["fast"] = manager._execute(lambda worker: worker.active_page.url, timeout=0.15)
-            fast_finished.set()
-
-        slow_thread = threading.Thread(target=run_slow)
-        fast_thread = threading.Thread(target=run_fast)
         try:
             self.assertIsNot(slow_worker, fast_worker)
-            slow_thread.start()
-            fast_thread.start()
-            fast_thread.join(2.0)
-            self.assertTrue(fast_finished.is_set(), "the fast workflow queued behind the slow workflow")
-            self.assertFalse(slow_finished.is_set(), "the fast result should arrive while the other tab is still busy")
-            slow_thread.join(2.0)
-            self.assertEqual(result["slow"], slow_page.url)
-            self.assertEqual(result["fast"], fast_page.url)
+            slow_engine.start(slow_workflow)
+            self.assertTrue(slow_started.wait(2.0))
+            fast_engine.start(fast_workflow)
+            fast_engine._thread.join(2.0)
+            self.assertFalse(fast_engine.is_running, "the fast workflow queued behind the slow workflow")
+            self.assertTrue(slow_engine.is_running, "the fast workflow should finish while the slow one is still waiting")
+            self.assertEqual(fast_workflow.steps[0].result, fast_page.url)
+            slow_engine._thread.join(2.0)
+            self.assertFalse(slow_engine.is_running)
+            self.assertEqual(slow_workflow.steps[0].result, slow_page.url)
         finally:
+            for engine in (slow_engine, fast_engine):
+                if engine.is_running:
+                    engine.cancel()
+                if engine._thread is not None:
+                    engine._thread.join(timeout=2.0)
             slow_worker._q.put(None)
             fast_worker._q.put(None)
             slow_worker.join(timeout=5.0)
@@ -260,6 +267,108 @@ class PlaywrightDomTests(unittest.TestCase):
         manager._execute = execute_on_session_worker
         with self.assertRaisesRegex(RuntimeError, "already assigned to active workflow session"):
             manager.connect_managed_url(target, browser="Chrome")
+
+    def test_ai_studio_workflow_opens_its_own_tab_instead_of_adopting_another_session(self):
+        class FakePage:
+            def __init__(self, url, context):
+                self.url = url
+                self.context = context
+
+            def is_closed(self):
+                return False
+
+            def bring_to_front(self):
+                return None
+
+            def goto(self, url, **_kwargs):
+                self.url = url
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+            def new_page(self):
+                page = FakePage("about:blank", self)
+                self.pages.append(page)
+                return page
+
+        session_a, session_b = "workflow:Studio A", "workflow:Studio B"
+        context = FakeContext()
+        owner_page = FakePage("https://aistudio.google.com/apps/owner", context)
+        context.pages.append(owner_page)
+        worker = SimpleNamespace(
+            active_session_id=session_b,
+            active_page=None,
+            pages={},
+            context=None,
+            _connected=False,
+        )
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._target_redirects = {}
+        manager._session_state_lock = threading.RLock()
+        manager._session_targets = {session_a: owner_page.url}
+        manager._session_heartbeats = {session_a: time.monotonic()}
+        manager._session_active_calls = {}
+
+        result = manager._open_studio_page(
+            worker,
+            SimpleNamespace(contexts=[context]),
+            "https://aistudio.google.com/",
+            create=True,
+        )
+
+        self.assertTrue(result)
+        self.assertIsNot(worker.active_page, owner_page)
+        self.assertEqual(len(context.pages), 2)
+        self.assertEqual(worker.active_page.url, "https://aistudio.google.com/")
+
+    def test_ai_studio_workflow_rejects_the_same_active_chat_in_another_session(self):
+        class FakePage:
+            def __init__(self, url, context):
+                self.url = url
+                self.context = context
+
+            def is_closed(self):
+                return False
+
+            def bring_to_front(self):
+                return None
+
+        class FakeContext:
+            def __init__(self, page):
+                self.pages = [page]
+
+            def new_page(self):
+                raise AssertionError("a duplicate active Studio chat tab must not be created")
+
+        session_a, session_b = "workflow:Studio A", "workflow:Studio B"
+        target = "https://aistudio.google.com/apps/shared-chat?pli=1"
+        context = FakeContext(None)
+        owner_page = FakePage(target, context)
+        context.pages[0] = owner_page
+        worker = SimpleNamespace(
+            active_session_id=session_b,
+            active_page=None,
+            pages={},
+            context=None,
+            _connected=False,
+        )
+        manager = object.__new__(PlaywrightBrowserManager)
+        manager._target_redirects = {}
+        manager._session_state_lock = threading.RLock()
+        manager._session_targets = {session_a: target}
+        manager._session_heartbeats = {session_a: time.monotonic()}
+        manager._session_active_calls = {}
+        manager._page_assignment_lock = threading.Lock()
+        manager._session_context = contextvars.ContextVar("studio_collision_test", default=session_b)
+        manager._connection_errors = {}
+        manager.cdp_port = 9222
+        manager._existing_browser = lambda *_args, **_kwargs: SimpleNamespace(contexts=[context])
+        manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
+
+        self.assertFalse(manager.connect_cdp(create_if_missing=True, url=target))
+        self.assertIn("Google AI Studio chat collision", manager.get_connection_error())
+        self.assertEqual(len(context.pages), 1)
 
     def test_send_prompt_verifies_text_after_fill_timeout_before_one_send(self):
         prompt = "First line\n\nSecond line with Unicode: कालदृष्टि"
@@ -745,6 +854,12 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager.cdp_port = 9222
         manager._session_context = contextvars.ContextVar("passive_cdp_test", default="portfolio")
+        manager._page_assignment_lock = threading.Lock()
+        manager._session_state_lock = threading.RLock()
+        manager._session_heartbeats = {}
+        manager._session_targets = {}
+        manager._session_active_calls = {}
+        manager._connection_errors = {}
         manager._execute = lambda fn, timeout=60.0: fn(worker)
 
         self.assertFalse(manager.connect_cdp(create_if_missing=False))
@@ -769,6 +884,12 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager.cdp_port = 9222
         manager._session_context = contextvars.ContextVar("adopt_cdp_test", default="portfolio")
+        manager._page_assignment_lock = threading.Lock()
+        manager._session_state_lock = threading.RLock()
+        manager._session_heartbeats = {}
+        manager._session_targets = {}
+        manager._session_active_calls = {}
+        manager._connection_errors = {}
         manager._execute = lambda fn, timeout=60.0: fn(worker)
 
         self.assertTrue(manager.connect_cdp(create_if_missing=False))

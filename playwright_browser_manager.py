@@ -346,9 +346,9 @@ class PlaywrightBrowserManager:
         if worker is None or not worker.is_alive():
             return False
         session_id = self._session_id()
-        # The Playwright worker is shared by all workflows and the GUI monitor.
-        # Keep the last known page mapping so a busy queue is not mistaken for a
-        # disconnected browser. The next DOM operation will verify it on-worker.
+        # Keep this workflow's last known page mapping so a busy queue is not
+        # mistaken for a disconnected browser. The next DOM operation will
+        # verify it on the workflow's own Playwright thread.
         known_page = bool(worker.pages.get(session_id))
         try:
             def _check(w: PlaywrightWorker) -> bool:
@@ -400,6 +400,40 @@ class PlaywrightBrowserManager:
         except ValueError:
             return ""
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), parsed.query, parsed.fragment))
+
+    @classmethod
+    def _same_browser_page_route(cls, left: str, right: str) -> bool:
+        """Compare URLs that identify the same live browser page/session."""
+        try:
+            a, b = urlsplit(left or ""), urlsplit(right or "")
+            if (a.scheme.lower(), a.netloc.lower()) != (b.scheme.lower(), b.netloc.lower()):
+                return False
+            host = a.netloc.lower()
+            if host == "aistudio.google.com":
+                return cls._same_ai_studio_app(left, right)
+            if host == "gemini.google.com":
+                def gemini_path(path):
+                    path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
+                    return path.rstrip("/") or "/"
+                return gemini_path(a.path) == gemini_path(b.path)
+            return (a.path.rstrip("/") or "/", a.query) == (b.path.rstrip("/") or "/", b.query)
+        except ValueError:
+            return False
+
+    def _other_recent_session_targets(self, session_id: str):
+        """Return active/recent page assignments owned by other workflow sessions."""
+        active_after = time.monotonic() - 180.0
+        with self._session_state_lock:
+            return [
+                (owner, owner_url)
+                for owner, owner_url in self._session_targets.items()
+                if owner != session_id
+                and owner_url
+                and (
+                    self._session_active_calls.get(owner, 0) > 0
+                    or self._session_heartbeats.get(owner, 0.0) >= active_after
+                )
+            ]
 
     def matches_target(self, target_url: str, current_url: str) -> bool:
         """Check the saved URL, including any redirect observed on an explicit open."""
@@ -757,8 +791,24 @@ foreach ($root in $roots) {
             assigned = w.pages.get(session_id)
             contexts = attached_browser.contexts
             used_pages = list(w.pages.values())
+            other_targets = self._other_recent_session_targets(session_id)
+
+            def owned_by_other(page):
+                return any(self._same_browser_page_route(page.url, owner_url) for _, owner_url in other_targets)
+
+            if parsed.netloc.lower() == "gemini.google.com":
+                owner = next(
+                    (owner for owner, owner_url in other_targets
+                     if self._same_browser_page_route(target, owner_url)),
+                    None,
+                )
+                if owner is not None:
+                    raise RuntimeError(
+                        "Gemini chat collision: this conversation is already assigned to "
+                        f"active workflow session {owner}. Use a unique Gemini chat URL for each workflow."
+                    )
             available = [page for context in contexts for page in context.pages
-                         if page not in used_pages and not page.is_closed()]
+                         if page not in used_pages and not page.is_closed() and not owned_by_other(page)]
 
             def matches(page):
                 if page.is_closed():
@@ -785,6 +835,9 @@ foreach ($root in $roots) {
             w.context = page.context
             w._connected = True
             page.bring_to_front()
+            with self._session_state_lock:
+                self._session_targets[session_id] = page.url
+                self._session_heartbeats[session_id] = time.monotonic()
             return True
 
         def _connect(w: PlaywrightWorker):
@@ -1038,6 +1091,9 @@ foreach ($root in $roots) {
             w.context = page.context
             w._connected = True
             page.bring_to_front()
+            with self._session_state_lock:
+                self._session_targets[session_id] = page.url
+                self._session_heartbeats[session_id] = time.monotonic()
             return True
 
         def _connect(w: PlaywrightWorker):
@@ -1054,6 +1110,23 @@ foreach ($root in $roots) {
         if assigned is not None and assigned.is_closed():
             w.pages.pop(session_id, None)
             w.active_page = assigned = None
+
+        other_targets = self._other_recent_session_targets(session_id)
+
+        def owned_by_other(page):
+            return any(self._same_browser_page_route(page.url, owner_url) for _, owner_url in other_targets)
+
+        if target_url:
+            owner = next(
+                (owner for owner, owner_url in other_targets
+                 if self._same_browser_page_route(target_url, owner_url)),
+                None,
+            )
+            if owner is not None:
+                raise RuntimeError(
+                    "Google AI Studio chat collision: this Studio URL is already assigned to "
+                    f"active workflow session {owner}. Give each concurrent workflow its own Studio chat URL."
+                )
 
         def matching(page, allow_redirect=True):
             if page.is_closed():
@@ -1087,7 +1160,10 @@ foreach ($root in $roots) {
         # It must never navigate a tab attached to another workflow.
         used_pages = list(w.pages.values())
         contexts = browser.contexts
-        available = [page for context in contexts for page in context.pages if page not in used_pages]
+        available = [
+            page for context in contexts for page in context.pages
+            if page not in used_pages and not page.is_closed() and not owned_by_other(page)
+        ]
         page = next((candidate for candidate in available if matching(candidate, allow_redirect=False)), None)
         if page is None:
             page = next((candidate for candidate in available if matching(candidate)), None)
@@ -1131,6 +1207,9 @@ foreach ($root in $roots) {
         w.context = page.context
         w._connected = True
         remember_target(page)
+        with self._session_state_lock:
+            self._session_targets[session_id] = page.url
+            self._session_heartbeats[session_id] = time.monotonic()
         if create:
             page.bring_to_front()
         logger.info("Attached workflow session '%s' to an AI Studio tab.", session_id)
@@ -1139,19 +1218,24 @@ foreach ($root in $roots) {
     def connect_cdp(self, port: Optional[int] = None, create_if_missing: bool = True,
                     url: Optional[str] = None) -> bool:
         """Attach to local DevTools, optionally opening the supplied Studio URL."""
+        session_id = self._session_id()
+        self._connection_errors.pop(session_id, None)
         try:
             target_url = normalize_ai_studio_url(url) if url else None
 
             def _connect(w: PlaywrightWorker):
-                errors = []
-                browser = self._existing_browser(w, port, errors)
-                if browser is None and errors:
-                    logger.debug("Could not attach to DevTools: %s", "; ".join(errors))
-                return browser is not None and self._open_studio_page(w, browser, target_url, create_if_missing)
+                with self._page_assignment_lock:
+                    errors = []
+                    browser = self._existing_browser(w, port, errors)
+                    if browser is None and errors:
+                        logger.debug("Could not attach to DevTools: %s", "; ".join(errors))
+                    return browser is not None and self._open_studio_page(w, browser, target_url, create_if_missing)
 
             return bool(self._execute(_connect, timeout=45.0 if create_if_missing else 25.0))
         except Exception as exc:
-            logger.debug("Could not attach to a Studio tab: %s", exc)
+            detail = self._exception_detail(exc)
+            self._connection_errors[session_id] = detail
+            logger.debug("Could not attach to a Studio tab: %s", detail)
             return False
 
     def _start_managed_browser(self, w: PlaywrightWorker, errors: list):
@@ -1218,17 +1302,18 @@ foreach ($root in $roots) {
             target_url = normalize_ai_studio_url(url or DEFAULT_AI_STUDIO_URL)
 
             def _open(w: PlaywrightWorker):
-                errors = []
-                browser = self._existing_browser(w, None, errors)
-                if browser is None:
-                    if errors:
-                        logger.info(
-                            "The existing Chrome profile did not expose Playwright-compatible CDP; "
-                            "starting the persistent runner profile. Details: %s",
-                            "; ".join(errors),
-                        )
-                    browser = self._start_managed_chrome_browser(w, errors)
-                return self._open_studio_page(w, browser, target_url, create=True, use_blank=False)
+                with self._page_assignment_lock:
+                    errors = []
+                    browser = self._existing_browser(w, None, errors)
+                    if browser is None:
+                        if errors:
+                            logger.info(
+                                "The existing Chrome profile did not expose Playwright-compatible CDP; "
+                                "starting the persistent runner profile. Details: %s",
+                                "; ".join(errors),
+                            )
+                        browser = self._start_managed_chrome_browser(w, errors)
+                    return self._open_studio_page(w, browser, target_url, create=True, use_blank=False)
 
             connected = bool(self._execute(_open, timeout=70.0))
             if connected:
