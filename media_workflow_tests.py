@@ -230,6 +230,9 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(MediaWorkflow._quota_applies("prompt"))
         self.assertTrue(MediaWorkflow._quota_applies("image"))
         self.assertTrue(MediaWorkflow._quota_applies("video"))
+        self.assertTrue(MediaWorkflow._quota_applies("image", "Image Generation Limit"))
+        self.assertFalse(MediaWorkflow._quota_applies("video", "Image Generation Limit"))
+        self.assertTrue(MediaWorkflow._quota_applies("video", "Limit reached · Resets 4:37 PM"))
 
     def test_workspace_full_notice_uses_only_newest_response(self):
         class Response:
@@ -734,6 +737,158 @@ class MediaTests(unittest.TestCase):
             self.assertTrue((resumed.run_dir / "title.txt").is_file())
             context.close()
             browser.close()
+
+    def test_stopped_task_fails_promptly_and_is_not_reused(self):
+        from playwright.sync_api import sync_playwright
+
+        prompt = "Step 26: Export the final documentary."
+        html = """
+        <textarea placeholder="Enter a prompt"></textarea><button id="send">Send</button>
+        <div id="responses"></div>
+        <script>
+        let n = 0;
+        document.querySelector('#send').onclick = () => {
+          const input = document.querySelector('textarea'), text = input.value;
+          input.value = '';
+          n += 1;
+          const q = document.createElement('user-query');
+          q.innerHTML = '<h5 class="screen-reader-user-query-label">You said</h5><p class="query-text-line"></p>';
+          q.querySelector('p').textContent = text;
+          const r = document.createElement('model-response');
+          if (n === 1) {
+            r.innerHTML = '<div class="thinking-header">Finished thinking</div>'
+              + '<remy-goal-status-footer data-test-id="remy-goal-status-footer">'
+              + '<div data-test-id="status-footer" class="animate-in status-cancelled">'
+              + '<div role="status" aria-label="Stopped">Stopped</div></div></remy-goal-status-footer>';
+          } else {
+            r.innerHTML = '<video width="400" height="220"></video><button aria-label="Download video">Download video</button>';
+          }
+          document.querySelector('#responses').append(q, r);
+        };
+        </script>
+        """
+        with tempfile.TemporaryDirectory() as folder, sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=playwright.chromium.executable_path, headless=True
+            )
+            context = browser.new_context()
+            page = context.new_page()
+            page.route("**/*", lambda route, _req: route.fulfill(
+                status=200, content_type="text/html", body=html
+            ))
+            page.goto(GEMINI)
+            # Verify non-stopped prose is not misclassified and both Gemini stop banners are detected.
+            page.evaluate(
+                "document.querySelector('#responses').innerHTML = '<model-response>The conveyor stopped briefly before continuing.</model-response>'"
+            )
+            self.assertFalse(MediaWorkflow._response_stopped(page))
+            page.evaluate(
+                "document.querySelector('#responses').innerHTML = '<model-response><span data-test-id=\"stopped-task-message\">You stopped this task</span></model-response>'"
+            )
+            self.assertTrue(MediaWorkflow._response_stopped(page))
+            page.evaluate("document.querySelector('#responses').innerHTML = ''")
+
+            workflow = LocalMediaWorkflow("stopped-turn", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.test_pages = {"gemini": page}
+            workflow.begin()
+            workflow._select_model = lambda current: None
+            workflow.manifest["auto_step"] = {
+                "prompt": prompt,
+                "kind": "video",
+                "injection_started": True,
+                "injection_prompt": prompt,
+            }
+            clock = {"now": 100.0}
+            def fake_monotonic():
+                clock["now"] += 6.0
+                return clock["now"]
+
+            with mock.patch("media_workflow.time.monotonic", side_effect=fake_monotonic):
+                with self.assertRaisesRegex(RuntimeError, "stopped the task"):
+                    workflow._send(prompt, expected="video")
+                self.assertNotIn("pending", workflow.manifest)
+                self.assertEqual(workflow.manifest["auto_step"]["injection_user_count_before"], 1)
+                # Retrying must inject a second turn rather than reusing the stopped first turn.
+                text = workflow._send(prompt, expected="video")
+                self.assertIn("Download video", text)
+            self.assertEqual(page.locator("user-query").count(), 2)
+            context.close()
+            browser.close()
+
+    def test_reused_prompt_records_active_model_on_pending(self):
+        class Page:
+            url = GEMINI
+
+            def locator(self, *args, **kwargs):
+                return object()
+
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("reuse-model", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.begin()
+            prompt = "Step 26: Export the final documentary."
+            workflow.manifest["auto_step"] = {
+                "prompt": prompt,
+                "kind": "video",
+                "injection_started": True,
+                "injection_prompt": prompt,
+                "injection_user_count_before": 0,
+            }
+            page = Page()
+            workflow._page = lambda w, s, open_page=False: page
+            workflow._call = lambda fn, timeout=90, service="gemini": fn(SimpleNamespace())
+            workflow._visible = lambda loc: None
+            workflow._stop_visible = lambda p: False
+            workflow._response_stopped = lambda p, snap=None: False
+            workflow._latest_user_turn = lambda p: {"prompt": prompt, "has_response": False, "turn_count": 1}
+            workflow._snapshot = lambda p: {"text": "done", "media": [["VIDEO", "x.mp4"]], "count": 2}
+            workflow._current_gemini_model = lambda p: "Helium"
+            workflow._artifact_count = lambda p, k: 1
+            workflow._quota_notice = lambda p: ""
+            workflow._elicitation_visible = lambda p: False
+            workflow._workspace_full_notice = lambda p: ""
+
+            workflow.cancel.set()
+            with self.assertRaisesRegex(RuntimeError, "cancelled or timed out"):
+                workflow._send(prompt, expected="video")
+            self.assertEqual(workflow.manifest["pending"]["model"], "Helium")
+            self.assertTrue(workflow.manifest["pending"]["injection_reused"])
+
+    def test_image_generation_limit_does_not_abort_video_export_on_neon(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workflow = MediaWorkflow("video-image-quota", gemini=GEMINI, youtube=YOUTUBE, output=folder)
+            workflow.begin()
+            prompt = "Step 26: Export the final documentary."
+            page = SimpleNamespace(url=GEMINI, locator=lambda *a, **k: object())
+            workflow._page = lambda w, s, open_page=False: page
+            workflow._call = lambda fn, timeout=90, service="gemini": fn(SimpleNamespace())
+            workflow._visible = lambda loc: None
+            workflow._select_model = lambda p: None
+            workflow._composer = lambda p: (_ for _ in ()).throw(AssertionError("should not inject"))
+            workflow._stop_visible = lambda p: False
+            workflow._response_stopped = lambda p, snap=None: False
+            workflow._elicitation_visible = lambda p: False
+            workflow._workspace_full_notice = lambda p: ""
+            workflow._current_gemini_model = lambda p: "Neon"
+            workflow._quota_notice = lambda p: "Image Generation Limit"
+            workflow._artifact_count = lambda p, k: 1
+            workflow._snapshot = lambda p: {"text": "Exported MP4 ready", "media": [["VIDEO", "v.mp4"]], "count": 1}
+            workflow._stop_generation = mock.Mock(side_effect=AssertionError("must not stop Neon video export"))
+            workflow.manifest["pending"] = {
+                "prompt": prompt,
+                "before": {"text": "", "media": [], "count": 0},
+                "url": GEMINI,
+                "model": "Neon",
+                "injection_verified": True,
+            }
+            clock = {"now": 10.0}
+            def fake_monotonic():
+                clock["now"] += 6.0
+                return clock["now"]
+
+            with mock.patch("media_workflow.time.monotonic", side_effect=fake_monotonic):
+                text = workflow._send(prompt, expected="video")
+            self.assertEqual(text, "Exported MP4 ready")
+            workflow._stop_generation.assert_not_called()
 
 
 if __name__ == "__main__":

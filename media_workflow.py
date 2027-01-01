@@ -1043,7 +1043,7 @@ class MediaWorkflow:
                 # Stop control is already present.  That is a valid accepted
                 # submission; only an unchanged draft with no live signal is
                 # considered an injection failure.
-                if active is not None or response_changed or draft != expected:
+                if bool(active) or response_changed or draft != expected:
                     return {
                         "verified": True,
                         "draft": draft,
@@ -1111,6 +1111,50 @@ class MediaWorkflow:
         # those labels is what allowed the runner to advance while the prior
         # turn was still active.
         return MediaWorkflow._active_stop_control(page) is not None
+
+    @classmethod
+    def _response_stopped(cls, page, snapshot=None):
+        """Return True when the newest Gemini turn ended stopped or cancelled."""
+        try:
+            response = cls._response(page)
+        except Exception:
+            response = None
+        if response is not None:
+            try:
+                marker = response.locator(
+                    '[data-test-id="stopped-task-message"], '
+                    'remy-goal-status-footer [data-test-id="status-footer"].status-cancelled, '
+                    'remy-goal-status-footer [role="status"][aria-label="Stopped"]'
+                )
+                if cls._visible_text(marker) is not None:
+                    return True
+            except Exception:
+                pass
+        text = (snapshot or {}).get("text")
+        if text is None and response is not None:
+            try:
+                text = response.inner_text(timeout=1000)
+            except Exception:
+                text = ""
+        normalized = (text or "").strip()
+        if not normalized:
+            return False
+        if re.search(r"\b(?:you stopped this task|generation stopped)\b", normalized, re.I):
+            return True
+        return bool(
+            re.search(r"(?:^|\n)Stopped\s+Gemini said\s+Stopped\s*$", normalized, re.I)
+            or normalized.casefold() == "stopped"
+        )
+
+    def _clear_stopped_pending(self, page, prompt):
+        """Drop a stopped pending turn and advance the per-step turn baseline."""
+        self.manifest.pop("pending", None)
+        auto_state = self.manifest.get("auto_step")
+        if isinstance(auto_state, dict) and auto_state.get("injection_prompt") == prompt:
+            turn_count = int((self._latest_user_turn(page) or {}).get("turn_count", 0) or 0)
+            if turn_count > int(auto_state.get("injection_user_count_before", 0) or 0):
+                auto_state["injection_user_count_before"] = turn_count
+        self._save()
 
     def _stop_generation(self, page):
         """Stop a provider-blocked turn before routing the same prompt to Helium."""
@@ -1507,9 +1551,15 @@ class MediaWorkflow:
         return before
 
     @staticmethod
-    def _quota_applies(expected_kind):
-        """Only artifact-producing turns are blocked by a quota banner."""
-        return expected_kind in ("image", "video")
+    def _quota_applies(expected_kind, notice=""):
+        """Only block steps whose requested output is gated by the notice."""
+        if expected_kind not in ("image", "video"):
+            return False
+        if expected_kind == "video" and re.search(
+            r"\bimage\s+generation\s+limit\b", notice or "", re.I
+        ):
+            return False
+        return True
 
     @staticmethod
     def _elicitation_input(page):
@@ -1932,7 +1982,7 @@ class MediaWorkflow:
                     current = self._snapshot(page)
                     active = self._stop_visible(page)
                     accepted = bool(
-                        active is not None
+                        bool(active)
                         or current.get("count", 0) > before.get("count", 0)
                         or draft != prompt.strip()
                     )
@@ -1961,10 +2011,12 @@ class MediaWorkflow:
                 # A stopped turn can leave the pending manifest behind after
                 # the browser has already removed its Stop control.  If no new
                 # response was appended (or the newest response explicitly
-                # says the task was stopped), it is safe to submit this same
-                # authored prompt once more using the currently selected model.
-                stopped = bool(re.search(r"\b(?:you stopped this task|generation stopped)\b", current.get("text", ""), re.I))
-                if current.get("count", 0) <= before.get("count", 0) or stopped:
+                # shows the task was stopped/cancelled), advance the turn
+                # baseline so this same authored prompt can be sent once more.
+                stopped = self._response_stopped(page, current)
+                if stopped:
+                    self._clear_stopped_pending(page, prompt)
+                elif current.get("count", 0) <= before.get("count", 0):
                     self.manifest.pop("pending", None)
                     self._save()
                 else:
@@ -2000,25 +2052,32 @@ class MediaWorkflow:
                     and turn_count > count_before
                 ):
                     current = self._snapshot(page)
-                    active = self._stop_visible(page)
-                    response_count = int(current.get("count", 0) or 0)
-                    baseline_count = response_count - 1 if existing_turn.get("has_response") else response_count
-                    before = {"text": "", "media": [], "count": max(0, baseline_count)}
-                    self.manifest["pending"] = {
-                        "prompt": prompt,
-                        "before": before,
-                        "url": page.url,
-                        "injection_verified": True,
-                        "injection_reused": True,
-                        "injection_verified_at": datetime.now().isoformat(timespec="seconds"),
-                        "injection_response_count": response_count,
-                    }
-                    self._save()
-                    self.status(
-                        "injection",
-                        "Found the exact step already accepted in Gemini; reusing it instead of injecting a duplicate.",
-                    )
-                    return before, False, active is not None
+                    if existing_turn.get("has_response") and self._response_stopped(page, current):
+                        # Never reuse a turn that already ended stopped/cancelled;
+                        # advance the baseline so this retry injects cleanly.
+                        auto_state["injection_user_count_before"] = turn_count
+                        self._save()
+                    else:
+                        active = self._stop_visible(page)
+                        response_count = int(current.get("count", 0) or 0)
+                        baseline_count = response_count - 1 if existing_turn.get("has_response") else response_count
+                        before = {"text": "", "media": [], "count": max(0, baseline_count)}
+                        self.manifest["pending"] = {
+                            "prompt": prompt,
+                            "before": before,
+                            "url": page.url,
+                            "model": self._current_gemini_model(page) or self._active_gemini_model or MEDIA_FALLBACK_MODEL,
+                            "injection_verified": True,
+                            "injection_reused": True,
+                            "injection_verified_at": datetime.now().isoformat(timespec="seconds"),
+                            "injection_response_count": response_count,
+                        }
+                        self._save()
+                        self.status(
+                            "injection",
+                            "Found the exact step already accepted in Gemini; reusing it instead of injecting a duplicate.",
+                        )
+                        return before, False, bool(active)
             if not preserve_model:
                 self._select_model(page)
             before = self._snapshot(page)
@@ -2121,11 +2180,11 @@ class MediaWorkflow:
                     raw_quota = self._quota_notice(page)
                     # A quota banner is often left in Gemini's shared
                     # composer after an earlier image-generation turn.  It
-                    # must only gate steps that actually require a media
-                    # artifact; planning, review, synchronization, script,
-                    # and other text steps can complete normally underneath
-                    # the stale banner.
-                    quota = self._quota_notice(page) if self._quota_applies(expected_kind) else ""
+                    # must only gate steps that actually require the limited
+                    # capability; planning, review, synchronization, script,
+                    # text, and video export steps continue underneath an
+                    # image-only limit notice.
+                    quota = raw_quota if self._quota_applies(expected_kind, raw_quota) else ""
                     # A prompt can produce a clarification card after it was
                     # sent (especially image/video planning requests).  Keep
                     # that card separate from the authored workflow response
@@ -2133,12 +2192,21 @@ class MediaWorkflow:
                     # a completed step with no artifact.
                     option = self._elicitation_visible(page)
                     current_model = self._current_gemini_model(page)
-                    return (self._snapshot(page), busy,
-                            self._artifact_count(page, expected_kind) if expected_kind else 1,
-                            option, quota, raw_quota, current_model,
-                            self._workspace_full_notice(page))
+                    snapshot = self._snapshot(page)
+                    stopped = self._response_stopped(page, snapshot)
+                    return (
+                        snapshot,
+                        busy,
+                        self._artifact_count(page, expected_kind) if expected_kind else 1,
+                        option,
+                        quota,
+                        raw_quota,
+                        current_model,
+                        self._workspace_full_notice(page),
+                        stopped,
+                    )
                 (snapshot, busy, artifacts, elicitation, quota, raw_quota,
-                 current_model, workspace_notice) = self._call(read)
+                 current_model, workspace_notice, stopped) = self._call(read)
                 if workspace_notice:
                     # A full Gemini workspace is conversation-scoped.  Move
                     # this exact authored step to a fresh Task chat instead
@@ -2176,7 +2244,7 @@ class MediaWorkflow:
                 if raw_quota and not quota and not stale_quota_notice_logged:
                     self.status(
                         "model",
-                        "Gemini shows an image-quota banner, but this step is text/planning; continuing without pausing."
+                        f"Gemini shows {raw_quota!r}, which does not block this {expected_kind or 'text/planning'} step; continuing without pausing."
                     )
                     stale_quota_notice_logged = True
                 # Gemini can leave an old Image Limit Reached banner in the
@@ -2208,6 +2276,7 @@ class MediaWorkflow:
                         def reroute(w):
                             page = self._page(w, "gemini")
                             self._stop_generation(page)
+                            self._clear_stopped_pending(page, prompt)
                             if not self._switch_model(page, MEDIA_FALLBACK_MODEL):
                                 # This is commonly a transient picker
                                 # re-render immediately after stopping Neon.
@@ -2258,9 +2327,10 @@ class MediaWorkflow:
                                 def probe_quota(w):
                                     page = self._page(w, "gemini")
                                     page.reload(wait_until="domcontentloaded", timeout=60000)
+                                    probed_notice = self._quota_notice(page)
                                     return (
                                         self._current_gemini_model(page),
-                                        self._quota_notice(page) if self._quota_applies(expected_kind) else "",
+                                        probed_notice if self._quota_applies(expected_kind, probed_notice) else "",
                                     )
 
                                 try:
@@ -2353,8 +2423,28 @@ class MediaWorkflow:
                     continue
                 if snapshot != last or busy:
                     last, stable_since = snapshot, time.monotonic()
+                if (
+                    stopped
+                    and not busy
+                    and not quota
+                    and not elicitation
+                    and snapshot != before
+                    and (expected_kind is None or not artifacts)
+                    and time.monotonic() - stable_since >= 5
+                ):
+                    if clear_pending:
+                        self._call(
+                            lambda w: self._clear_stopped_pending(self._page(w, "gemini"), prompt),
+                            timeout=30,
+                            service="gemini",
+                        )
+                        raise RuntimeError(
+                            f"Gemini stopped the task before returning the {expected_kind or 'response'}."
+                        )
+                    return "", snapshot
                 if (snapshot != before and (snapshot["text"] or snapshot["media"])
                         and not busy and artifacts
+                        and (not stopped or expected_kind in ("image", "video"))
                         and time.monotonic() - stable_since >= 5):
                     self.manifest["last_response"] = snapshot["text"]
                     if snapshot["text"]:
