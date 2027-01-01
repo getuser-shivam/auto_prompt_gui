@@ -31,87 +31,6 @@ class PlaywrightDomTests(unittest.TestCase):
         def inner_text(self, timeout=None):
             return self.text
 
-    def test_workflow_sessions_execute_browser_calls_on_separate_workers(self):
-        class FakePage:
-            def __init__(self, url):
-                self.url = url
-
-            def set_default_timeout(self, _timeout):
-                return None
-
-            def set_default_navigation_timeout(self, _timeout):
-                return None
-
-        slow_id, fast_id = "workflow:slow", "workflow:fast"
-        slow_page = FakePage("https://aistudio.google.com/apps/slow")
-        fast_page = FakePage("https://gemini.google.com/app/fast")
-        slow_worker, fast_worker = PlaywrightWorker(), PlaywrightWorker()
-        slow_worker.name = "PlaywrightWorker:test-slow"
-        fast_worker.name = "PlaywrightWorker:test-fast"
-        slow_worker.start()
-        fast_worker.start()
-        self.assertTrue(slow_worker._ready_event.wait(5.0))
-        self.assertTrue(fast_worker._ready_event.wait(5.0))
-        slow_worker.pages[slow_id] = slow_page
-        fast_worker.pages[fast_id] = fast_page
-        manager = object.__new__(PlaywrightBrowserManager)
-        manager._worker = None
-        manager._workers = {slow_id: slow_worker, fast_id: fast_worker}
-        manager._workers_lock = threading.RLock()
-        manager._session_state_lock = threading.RLock()
-        manager._session_heartbeats = {}
-        manager._session_targets = {}
-        manager._session_active_calls = {}
-        manager._session_context = contextvars.ContextVar("parallel_workflow_test", default="default")
-
-        slow_started = threading.Event()
-        def send_for(session_id, page, *, delay=0.0):
-            def send(_prompt):
-                token = manager._session_context.set(session_id)
-                try:
-                    def operation(worker):
-                        self.assertIs(worker.active_page, page)
-                        if session_id == slow_id:
-                            slow_started.set()
-                        time.sleep(delay)
-                        return worker.active_page.url
-
-                    return manager._execute(operation, timeout=2.0)
-                finally:
-                    manager._session_context.reset(token)
-
-            return send
-
-        slow_engine = WorkflowEngine()
-        fast_engine = WorkflowEngine()
-        slow_engine.send_and_wait_fn = send_for(slow_id, slow_page, delay=0.5)
-        fast_engine.send_and_wait_fn = send_for(fast_id, fast_page)
-        slow_workflow = Workflow("slow", steps=[WorkflowStep("slow", "slow prompt", delay_after=0)])
-        fast_workflow = Workflow("fast", steps=[WorkflowStep("fast", "fast prompt", delay_after=0)])
-
-        try:
-            self.assertIsNot(slow_worker, fast_worker)
-            slow_engine.start(slow_workflow)
-            self.assertTrue(slow_started.wait(2.0))
-            fast_engine.start(fast_workflow)
-            fast_engine._thread.join(2.0)
-            self.assertFalse(fast_engine.is_running, "the fast workflow queued behind the slow workflow")
-            self.assertTrue(slow_engine.is_running, "the fast workflow should finish while the slow one is still waiting")
-            self.assertEqual(fast_workflow.steps[0].result, fast_page.url)
-            slow_engine._thread.join(2.0)
-            self.assertFalse(slow_engine.is_running)
-            self.assertEqual(slow_workflow.steps[0].result, slow_page.url)
-        finally:
-            for engine in (slow_engine, fast_engine):
-                if engine.is_running:
-                    engine.cancel()
-                if engine._thread is not None:
-                    engine._thread.join(timeout=2.0)
-            slow_worker._q.put(None)
-            fast_worker._q.put(None)
-            slow_worker.join(timeout=5.0)
-            fast_worker.join(timeout=5.0)
-
     def test_managed_gemini_connections_keep_workflow_context_on_worker_thread(self):
         class FakePage:
             def __init__(self, url, context):
@@ -156,14 +75,6 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager._session_context = contextvars.ContextVar("managed_gemini_session_test", default="default")
         manager._worker = worker
-        manager._workers = {"default": worker}
-        manager._workers_lock = threading.RLock()
-        manager._session_state_lock = threading.RLock()
-        manager._session_heartbeats = {}
-        manager._session_targets = {}
-        manager._session_active_calls = {}
-        manager._browser_launch_lock = threading.Lock()
-        manager._page_assignment_lock = threading.Lock()
         manager._existing_browser = lambda *args, **kwargs: browser
 
         def execute_on_worker_thread(fn, timeout=60.0, progress=None):
@@ -204,172 +115,6 @@ class PlaywrightDomTests(unittest.TestCase):
             session.connect_managed_url(target, browser="Chrome")
         self.assertEqual(len(context.pages), 2, "a collision must not create another Gemini tab")
 
-    def test_managed_gemini_connections_detect_cross_worker_chat_collision(self):
-        class FakePage:
-            def __init__(self, url, context):
-                self.url = url
-                self.context = context
-
-            def is_closed(self):
-                return False
-
-            def bring_to_front(self):
-                return None
-
-        class FakeContext:
-            def __init__(self):
-                self.pages = []
-
-            def new_page(self):
-                raise AssertionError("a duplicate Gemini chat tab must not be created")
-
-        class FakeBrowser:
-            def __init__(self, context):
-                self.contexts = [context]
-
-            def is_connected(self):
-                return True
-
-        session_a = "workflow:Gemini A"
-        session_b = "workflow:Gemini B"
-        target = "https://gemini.google.com/app/shared-chat?pli=1"
-        context = FakeContext()
-        page = FakePage(target, context)
-        context.pages.append(page)
-        browser = FakeBrowser(context)
-        worker = SimpleNamespace(
-            browser=browser,
-            pages={},
-            active_page=None,
-            active_session_id="default",
-            context=context,
-            _connected=True,
-            media_page_conflicts={},
-            media_session_heartbeats={},
-        )
-        manager = object.__new__(PlaywrightBrowserManager)
-        manager._session_context = contextvars.ContextVar("cross_worker_collision_test", default=session_b)
-        manager._session_state_lock = threading.RLock()
-        manager._browser_launch_lock = threading.Lock()
-        manager._session_targets = {session_a: target}
-        manager._session_heartbeats = {session_a: 0.0}
-        manager._session_active_calls = {session_a: 1}
-        manager._page_assignment_lock = threading.Lock()
-        manager._worker = worker
-        manager._workers = {session_b: worker}
-        manager._workers_lock = threading.RLock()
-
-        def execute_on_session_worker(fn, timeout=60.0, progress=None):
-            worker.active_session_id = session_b
-            worker.active_page = worker.pages.get(session_b)
-            return fn(worker)
-
-        manager._execute = execute_on_session_worker
-        with self.assertRaisesRegex(RuntimeError, "already assigned to active workflow session"):
-            manager.connect_managed_url(target, browser="Chrome")
-
-    def test_ai_studio_workflow_opens_its_own_tab_instead_of_adopting_another_session(self):
-        class FakePage:
-            def __init__(self, url, context):
-                self.url = url
-                self.context = context
-
-            def is_closed(self):
-                return False
-
-            def bring_to_front(self):
-                return None
-
-            def goto(self, url, **_kwargs):
-                self.url = url
-
-        class FakeContext:
-            def __init__(self):
-                self.pages = []
-
-            def new_page(self):
-                page = FakePage("about:blank", self)
-                self.pages.append(page)
-                return page
-
-        session_a, session_b = "workflow:Studio A", "workflow:Studio B"
-        context = FakeContext()
-        owner_page = FakePage("https://aistudio.google.com/apps/owner", context)
-        context.pages.append(owner_page)
-        worker = SimpleNamespace(
-            active_session_id=session_b,
-            active_page=None,
-            pages={},
-            context=None,
-            _connected=False,
-        )
-        manager = object.__new__(PlaywrightBrowserManager)
-        manager._target_redirects = {}
-        manager._session_state_lock = threading.RLock()
-        manager._session_targets = {session_a: owner_page.url}
-        manager._session_heartbeats = {session_a: time.monotonic()}
-        manager._session_active_calls = {}
-
-        result = manager._open_studio_page(
-            worker,
-            SimpleNamespace(contexts=[context]),
-            "https://aistudio.google.com/",
-            create=True,
-        )
-
-        self.assertTrue(result)
-        self.assertIsNot(worker.active_page, owner_page)
-        self.assertEqual(len(context.pages), 2)
-        self.assertEqual(worker.active_page.url, "https://aistudio.google.com/")
-
-    def test_ai_studio_workflow_rejects_the_same_active_chat_in_another_session(self):
-        class FakePage:
-            def __init__(self, url, context):
-                self.url = url
-                self.context = context
-
-            def is_closed(self):
-                return False
-
-            def bring_to_front(self):
-                return None
-
-        class FakeContext:
-            def __init__(self, page):
-                self.pages = [page]
-
-            def new_page(self):
-                raise AssertionError("a duplicate active Studio chat tab must not be created")
-
-        session_a, session_b = "workflow:Studio A", "workflow:Studio B"
-        target = "https://aistudio.google.com/apps/shared-chat?pli=1"
-        context = FakeContext(None)
-        owner_page = FakePage(target, context)
-        context.pages[0] = owner_page
-        worker = SimpleNamespace(
-            active_session_id=session_b,
-            active_page=None,
-            pages={},
-            context=None,
-            _connected=False,
-        )
-        manager = object.__new__(PlaywrightBrowserManager)
-        manager._target_redirects = {}
-        manager._session_state_lock = threading.RLock()
-        manager._session_targets = {session_a: target}
-        manager._session_heartbeats = {session_a: time.monotonic()}
-        manager._session_active_calls = {}
-        manager._page_assignment_lock = threading.Lock()
-        manager._session_context = contextvars.ContextVar("studio_collision_test", default=session_b)
-        manager._connection_errors = {}
-        manager.cdp_port = 9222
-        manager._existing_browser = lambda *_args, **_kwargs: SimpleNamespace(contexts=[context])
-        manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
-
-        self.assertFalse(manager.connect_cdp(create_if_missing=True, url=target))
-        self.assertIn("Google AI Studio chat collision", manager.get_connection_error())
-        self.assertEqual(len(context.pages), 1)
-
     def test_send_prompt_verifies_text_after_fill_timeout_before_one_send(self):
         prompt = "First line\n\nSecond line with Unicode: कालदृष्टि"
 
@@ -377,15 +122,6 @@ class PlaywrightDomTests(unittest.TestCase):
             def __init__(self):
                 self.value = ""
                 self.fill_calls = 0
-
-            def wait_for(self, state=None, timeout=None):
-                return None
-
-            def is_enabled(self, timeout=None):
-                return True
-
-            def is_editable(self, timeout=None):
-                return True
 
             def fill(self, text, timeout=None):
                 self.fill_calls += 1
@@ -426,7 +162,6 @@ class PlaywrightDomTests(unittest.TestCase):
                 self.click_calls += 1
                 self.page.body += "\n" + self.composer.value
                 self.composer.value = ""
-                raise TimeoutError("simulated delayed Send acknowledgment after delivery")
 
         page = FakePage()
         composer = FakeInput()
@@ -456,155 +191,6 @@ class PlaywrightDomTests(unittest.TestCase):
         self.assertIn("Prompt submitted via Playwright DOM", result)
         self.assertEqual(composer.fill_calls, 1)
         self.assertEqual(send_button.click_calls, 1)
-        self.assertEqual(worker.usage_state["test"]["submitted"], 1)
-
-    def test_chat_input_skips_visible_noneditable_duplicate(self):
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            try:
-                page = browser.new_page()
-                page.set_content('''
-                    <div role="textbox" aria-label="Make changes, ask for anything"
-                         contenteditable="false">stale composer</div>
-                    <div role="textbox" aria-label="Make changes, ask for anything"
-                         contenteditable="plaintext-only"></div>
-                ''')
-                input_box = PlaywrightBrowserManager._visible_chat_input(page)
-                self.assertIsNotNone(input_box)
-                self.assertTrue(input_box.is_editable())
-                input_box.fill("current prompt")
-                self.assertEqual(input_box.inner_text(), "current prompt")
-            finally:
-                browser.close()
-
-    def test_chat_composer_waits_for_replaced_editor_to_become_editable(self):
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            try:
-                page = browser.new_page()
-                page.set_content('''
-                    <div role="textbox" aria-label="Make changes, ask for anything"
-                         contenteditable="false">loading</div>
-                    <script>
-                      setTimeout(() => {
-                        const old = document.querySelector('[role="textbox"]');
-                        const live = document.createElement('div');
-                        live.setAttribute('role', 'textbox');
-                        live.setAttribute('aria-label', 'Make changes, ask for anything');
-                        live.setAttribute('contenteditable', 'plaintext-only');
-                        old.replaceWith(live);
-                      }, 350);
-                    </script>
-                ''')
-                worker = SimpleNamespace(active_page=page)
-                manager = object.__new__(PlaywrightBrowserManager)
-                manager._session_context = contextvars.ContextVar("live_composer_retry_test", default="test")
-                manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
-                composer = manager._fill_chat_composer(page, "waited prompt", timeout=3.0)
-                self.assertEqual(composer.inner_text(), "waited prompt")
-            finally:
-                browser.close()
-
-    def test_send_prompt_uses_guarded_dom_fallback_when_timed_out_click_did_not_send(self):
-        prompt = "The prompt must be sent once, even with a delayed Studio button."
-
-        class FakeInput:
-            def __init__(self):
-                self.value = ""
-
-            def wait_for(self, state=None, timeout=None):
-                return None
-
-            def is_enabled(self, timeout=None):
-                return True
-
-            def is_editable(self, timeout=None):
-                return True
-
-            def fill(self, text, timeout=None):
-                self.value = text
-
-            def input_value(self, timeout=None):
-                return self.value
-
-            def inner_text(self, timeout=None):
-                return self.value
-
-        class FakeBody:
-            def __init__(self, page):
-                self.page = page
-
-            def inner_text(self, timeout=None):
-                return self.page.body
-
-        class FakePage:
-            url = "https://aistudio.google.com/apps/test-project"
-
-            def __init__(self):
-                self.body = "Previous completed response"
-
-            def locator(self, selector):
-                if selector == "body":
-                    return FakeBody(self)
-                raise AssertionError(f"Unexpected locator: {selector}")
-
-        class FakeSendButton:
-            def __init__(self, page, composer):
-                self.page = page
-                self.composer = composer
-                self.click_calls = 0
-                self.fallback_calls = 0
-
-            def click(self, timeout=None):
-                self.click_calls += 1
-                raise TimeoutError("simulated click did not reach the button")
-
-            def is_visible(self, timeout=None):
-                return True
-
-            def is_enabled(self, timeout=None):
-                return True
-
-            def evaluate(self, _script, timeout=None):
-                self.fallback_calls += 1
-                self.page.body += "\n" + self.composer.value
-                self.composer.value = ""
-
-        page = FakePage()
-        composer = FakeInput()
-        send_button = FakeSendButton(page, composer)
-        worker = SimpleNamespace(active_page=page, submission_state={}, usage_state={})
-        manager = object.__new__(PlaywrightBrowserManager)
-        manager._session_context = contextvars.ContextVar("guarded_send_fallback_test", default="test")
-        manager._execute = lambda fn, timeout=60.0, progress=None: fn(worker)
-        manager._visible_chat_input = lambda _page: composer
-        manager._visible_send_button = lambda _page, _input: send_button
-        manager._inspect_page = lambda _page, baseline_body="", quick=False: {
-            "is_generating": False,
-            "is_finished": False,
-            "status_text": "",
-            "turn_header_count": 0,
-        }
-
-        fake_clock = [0.0]
-
-        def monotonic():
-            return fake_clock[0]
-
-        def advance(seconds):
-            fake_clock[0] += seconds
-
-        with patch("playwright_browser_manager.time.monotonic", side_effect=monotonic), patch(
-            "playwright_browser_manager.time.sleep", side_effect=advance
-        ):
-            result = manager.send_prompt(
-                prompt,
-                state={"connected": True, "is_ai_studio": True, "chat_ready": True},
-            )
-
-        self.assertIn("Prompt submitted", result)
-        self.assertEqual(send_button.click_calls, 1)
-        self.assertEqual(send_button.fallback_calls, 1)
         self.assertEqual(worker.usage_state["test"]["submitted"], 1)
 
     def test_publish_matching_does_not_confuse_visit_with_republish(self):
@@ -1013,12 +599,6 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager.cdp_port = 9222
         manager._session_context = contextvars.ContextVar("passive_cdp_test", default="portfolio")
-        manager._page_assignment_lock = threading.Lock()
-        manager._session_state_lock = threading.RLock()
-        manager._session_heartbeats = {}
-        manager._session_targets = {}
-        manager._session_active_calls = {}
-        manager._connection_errors = {}
         manager._execute = lambda fn, timeout=60.0: fn(worker)
 
         self.assertFalse(manager.connect_cdp(create_if_missing=False))
@@ -1043,12 +623,6 @@ class PlaywrightDomTests(unittest.TestCase):
         manager = object.__new__(PlaywrightBrowserManager)
         manager.cdp_port = 9222
         manager._session_context = contextvars.ContextVar("adopt_cdp_test", default="portfolio")
-        manager._page_assignment_lock = threading.Lock()
-        manager._session_state_lock = threading.RLock()
-        manager._session_heartbeats = {}
-        manager._session_targets = {}
-        manager._session_active_calls = {}
-        manager._connection_errors = {}
         manager._execute = lambda fn, timeout=60.0: fn(worker)
 
         self.assertTrue(manager.connect_cdp(create_if_missing=False))
@@ -1065,8 +639,6 @@ class PlaywrightDomTests(unittest.TestCase):
 
         manager = object.__new__(PlaywrightBrowserManager)
         manager._worker = Worker()
-        manager._workers = {"portfolio": manager._worker}
-        manager._workers_lock = threading.RLock()
         manager._session_context = contextvars.ContextVar("busy_connection_test", default="portfolio")
 
         def busy_execute(_fn, timeout=60.0):

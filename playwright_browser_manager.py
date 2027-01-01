@@ -227,14 +227,6 @@ class PlaywrightBrowserManager:
         self.cdp_port = cdp_port
         self._worker: Optional[PlaywrightWorker] = None
         self._session_context = contextvars.ContextVar("playwright_browser_session", default="default")
-        self._workers: Dict[str, PlaywrightWorker] = {}
-        self._workers_lock = threading.RLock()
-        self._session_state_lock = threading.RLock()
-        self._session_heartbeats: Dict[str, float] = {}
-        self._session_targets: Dict[str, str] = {}
-        self._session_active_calls: Dict[str, int] = {}
-        self._browser_launch_lock = threading.Lock()
-        self._page_assignment_lock = threading.Lock()
         self._model_rotation_errors: Dict[str, str] = {}
         self._connection_errors: Dict[str, str] = {}
         self._target_redirects: Dict[str, tuple[str, str]] = {}
@@ -258,12 +250,6 @@ class PlaywrightBrowserManager:
             previous_session = worker.active_session_id
             worker.active_session_id = session_id
             worker.active_page = worker.pages.get(session_id)
-            with self._session_state_lock:
-                now = time.monotonic()
-                self._session_active_calls[session_id] = self._session_active_calls.get(session_id, 0) + 1
-                self._session_heartbeats[session_id] = now
-                if worker.active_page is not None:
-                    self._session_targets[session_id] = worker.active_page.url
             try:
                 if worker.active_page is not None:
                     # Prevent a single locator with no explicit timeout from
@@ -276,65 +262,19 @@ class PlaywrightBrowserManager:
                 result = fn(worker)
                 if worker.active_page is not None:
                     worker.pages[session_id] = worker.active_page
+                worker.media_session_heartbeats[session_id] = time.monotonic()
                 return result
             finally:
-                finished_at = time.monotonic()
-                worker.media_session_heartbeats[session_id] = finished_at
-                with self._session_state_lock:
-                    self._session_heartbeats[session_id] = finished_at
-                    if worker.active_page is not None:
-                        self._session_targets[session_id] = worker.active_page.url
-                    active_calls = self._session_active_calls.get(session_id, 0) - 1
-                    if active_calls > 0:
-                        self._session_active_calls[session_id] = active_calls
-                    else:
-                        self._session_active_calls.pop(session_id, None)
                 worker.active_page = previous_page
                 worker.active_session_id = previous_session
 
-        worker = self._get_worker(session_id, create=True)
-        return worker.execute(_in_session, timeout=timeout, progress=progress)
+        return self._worker.execute(_in_session, timeout=timeout, progress=progress)
 
-    def _start_worker(self, session_id: str = "default"):
-        """Create one Playwright thread per workflow session.
-
-        A workflow may keep a browser operation in a waiter for several
-        minutes (YouTube ingest/upload and generation polling). With a single
-        global worker, every other workflow queues behind it and times out
-        despite owning a separate tab. Dedicated threads preserve Playwright's
-        thread affinity while letting separate workflow tabs make progress.
-        """
-        with self._workers_lock:
-            worker = self._workers.get(session_id)
-            if worker is not None and worker.is_alive():
-                return worker
-            if session_id == "default" and self._worker is not None and self._worker.is_alive():
-                worker = self._worker
-            else:
-                worker = PlaywrightWorker()
-                worker.name = f"PlaywrightWorker:{session_id}"
-                worker.start()
-                worker._ready_event.wait(timeout=5.0)
-            self._workers[session_id] = worker
-            if session_id == "default":
-                self._worker = worker
-            return worker
-
-    def _get_worker(self, session_id: Optional[str] = None, *, create: bool = True):
-        session_id = session_id or self._session_id()
-        with self._workers_lock:
-            worker = self._workers.get(session_id)
-            # Preserve compatibility with tests and older integrations that
-            # assign the legacy default worker directly.
-            if worker is None and session_id == "default":
-                worker = getattr(self, "_worker", None)
-                if worker is not None:
-                    self._workers[session_id] = worker
-            if worker is not None and worker.is_alive():
-                return worker
-        if not create:
-            return None
-        return self._start_worker(session_id)
+    def _start_worker(self):
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = PlaywrightWorker()
+            self._worker.start()
+            self._worker._ready_event.wait(timeout=5.0)
 
     # ═══════════════════════════════════════════════════
     # CONNECTION & LAUNCH MANAGEMENT
@@ -342,14 +282,13 @@ class PlaywrightBrowserManager:
 
     def is_connected(self) -> bool:
         """Check if currently connected to a browser page with active DOM."""
-        worker = self._get_worker(create=False)
-        if worker is None or not worker.is_alive():
+        if not self._worker or not self._worker.is_alive():
             return False
         session_id = self._session_id()
-        # Keep this workflow's last known page mapping so a busy queue is not
-        # mistaken for a disconnected browser. The next DOM operation will
-        # verify it on the workflow's own Playwright thread.
-        known_page = bool(worker.pages.get(session_id))
+        # The Playwright worker is shared by all workflows and the GUI monitor.
+        # Keep the last known page mapping so a busy queue is not mistaken for a
+        # disconnected browser. The next DOM operation will verify it on-worker.
+        known_page = bool(self._worker.pages.get(session_id))
         try:
             def _check(w: PlaywrightWorker) -> bool:
                 if not w.active_page:
@@ -383,7 +322,7 @@ class PlaywrightBrowserManager:
         Gemini ``/app/<chat>`` still share the server-side conversation.  The
         media workflow uses this signal to stop before prompts can be mixed.
         """
-        worker = self._get_worker(create=False)
+        worker = self._worker
         if worker is None:
             return False
         return bool(getattr(worker, "media_page_conflicts", {}).get(self._session_id(), False))
@@ -400,40 +339,6 @@ class PlaywrightBrowserManager:
         except ValueError:
             return ""
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), parsed.query, parsed.fragment))
-
-    @classmethod
-    def _same_browser_page_route(cls, left: str, right: str) -> bool:
-        """Compare URLs that identify the same live browser page/session."""
-        try:
-            a, b = urlsplit(left or ""), urlsplit(right or "")
-            if (a.scheme.lower(), a.netloc.lower()) != (b.scheme.lower(), b.netloc.lower()):
-                return False
-            host = a.netloc.lower()
-            if host == "aistudio.google.com":
-                return cls._same_ai_studio_app(left, right)
-            if host == "gemini.google.com":
-                def gemini_path(path):
-                    path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
-                    return path.rstrip("/") or "/"
-                return gemini_path(a.path) == gemini_path(b.path)
-            return (a.path.rstrip("/") or "/", a.query) == (b.path.rstrip("/") or "/", b.query)
-        except ValueError:
-            return False
-
-    def _other_recent_session_targets(self, session_id: str):
-        """Return active/recent page assignments owned by other workflow sessions."""
-        active_after = time.monotonic() - 180.0
-        with self._session_state_lock:
-            return [
-                (owner, owner_url)
-                for owner, owner_url in self._session_targets.items()
-                if owner != session_id
-                and owner_url
-                and (
-                    self._session_active_calls.get(owner, 0) > 0
-                    or self._session_heartbeats.get(owner, 0.0) >= active_after
-                )
-            ]
 
     def matches_target(self, target_url: str, current_url: str) -> bool:
         """Check the saved URL, including any redirect observed on an explicit open."""
@@ -783,7 +688,7 @@ foreach ($root in $roots) {
         # worker thread. ContextVars do not automatically cross that boundary.
         session_id = self._session_id()
 
-        def _connect_page(w: PlaywrightWorker):
+        def _connect(w: PlaywrightWorker):
             errors = []
             attached_browser = self._existing_browser(w, None, errors, browser_preference=browser)
             if attached_browser is None:
@@ -791,24 +696,8 @@ foreach ($root in $roots) {
             assigned = w.pages.get(session_id)
             contexts = attached_browser.contexts
             used_pages = list(w.pages.values())
-            other_targets = self._other_recent_session_targets(session_id)
-
-            def owned_by_other(page):
-                return any(self._same_browser_page_route(page.url, owner_url) for _, owner_url in other_targets)
-
-            if parsed.netloc.lower() == "gemini.google.com":
-                owner = next(
-                    (owner for owner, owner_url in other_targets
-                     if self._same_browser_page_route(target, owner_url)),
-                    None,
-                )
-                if owner is not None:
-                    raise RuntimeError(
-                        "Gemini chat collision: this conversation is already assigned to "
-                        f"active workflow session {owner}. Use a unique Gemini chat URL for each workflow."
-                    )
             available = [page for context in contexts for page in context.pages
-                         if page not in used_pages and not page.is_closed() and not owned_by_other(page)]
+                         if page not in used_pages and not page.is_closed()]
 
             def matches(page):
                 if page.is_closed():
@@ -835,16 +724,7 @@ foreach ($root in $roots) {
             w.context = page.context
             w._connected = True
             page.bring_to_front()
-            with self._session_state_lock:
-                self._session_targets[session_id] = page.url
-                self._session_heartbeats[session_id] = time.monotonic()
             return True
-
-        def _connect(w: PlaywrightWorker):
-            # A second worker must not claim the same unassigned about:blank
-            # tab while the first session is navigating it to its target.
-            with self._page_assignment_lock:
-                return _connect_page(w)
 
         return bool(self._execute(_connect, timeout=180.0))
 
@@ -873,7 +753,7 @@ foreach ($root in $roots) {
         # reservation, falsely colliding with this workflow's existing tab.
         session_id = self._session_id()
 
-        def _connect_page(w: PlaywrightWorker):
+        def _connect(w: PlaywrightWorker):
             attached = None
             if w.browser is not None:
                 try:
@@ -882,18 +762,11 @@ foreach ($root in $roots) {
                 except Exception:
                     attached = None
             if attached is None:
-                # Two newly started workflow workers can connect at the same
-                # time. Serialize browser discovery/launch so they reuse one
-                # signed-in profile; page work remains concurrent.
-                with self._browser_launch_lock:
-                    if w.browser is not None and w.browser.is_connected():
-                        attached = w.browser
-                    else:
-                        errors = []
-                        if preference == "Edge":
-                            attached = self._start_managed_browser(w, errors)
-                        else:
-                            attached = self._start_managed_chrome_browser(w, errors)
+                errors = []
+                if preference == "Edge":
+                    attached = self._start_managed_browser(w, errors)
+                else:
+                    attached = self._start_managed_chrome_browser(w, errors)
 
             page = w.pages.get(session_id)
             target_parts = urlsplit(target)
@@ -913,37 +786,11 @@ foreach ($root in $roots) {
                     and canonical_gemini_session(owner) == canonical_gemini_session(session_id)
                 )
 
-            def same_url(left, right):
-                try:
-                    actual, expected = urlsplit(left or ""), urlsplit(right or "")
-                    if (actual.scheme, actual.netloc.lower()) != (expected.scheme, expected.netloc.lower()):
-                        return False
-                    if actual.netloc.lower() == "gemini.google.com":
-                        def chat_route(path):
-                            path = re.sub(r"^/u/\d+(?=/|$)", "", path or "/")
-                            return path.rstrip("/") or "/"
-                        return chat_route(actual.path) == chat_route(expected.path)
-                    return (actual.path, actual.query) == (expected.path, expected.query)
-                except ValueError:
-                    return False
-
             # ``pages`` is retained for resumable runs, so it is not by itself
             # an activity registry.  Ignore reservations that have not made a
             # browser call recently; otherwise a completed/failed workflow
             # forces every later run to open a second copy of the same chat.
             active_after = time.monotonic() - 180.0
-            with self._session_state_lock:
-                active_other_targets = [
-                    (owner, owner_url)
-                    for owner, owner_url in self._session_targets.items()
-                    if owner != session_id
-                    and not same_gemini_workflow(owner)
-                    and owner_url
-                    and (
-                        self._session_active_calls.get(owner, 0) > 0
-                        or self._session_heartbeats.get(owner, 0.0) >= active_after
-                    )
-                ]
             assigned_by_other = {
                 item for sid, item in w.pages.items()
                 if sid != session_id
@@ -952,14 +799,6 @@ foreach ($root in $roots) {
                 and not item.is_closed()
                 and w.media_session_heartbeats.get(sid, 0.0) >= active_after
             }
-            assigned_by_other.update(
-                candidate
-                for context in attached.contexts
-                for candidate in context.pages
-                if candidate is not None
-                and not candidate.is_closed()
-                and any(same_url(candidate.url, owner_url) for _, owner_url in active_other_targets)
-            )
             def matches(candidate):
                 if candidate is None or candidate.is_closed():
                     return False
@@ -1003,21 +842,13 @@ foreach ($root in $roots) {
             # both misleading in the UI and unsafe for prompt routing.
             active_matching_owner = next(
                 (
-                    sid for sid, owner_url in active_other_targets
-                    if is_gemini_target and same_url(target, owner_url)
+                    sid for sid, candidate in w.pages.items()
+                    if sid != session_id
+                    and candidate in assigned_by_other
+                    and matches(candidate)
                 ),
                 None,
             )
-            if active_matching_owner is None:
-                active_matching_owner = next(
-                    (
-                        sid for sid, candidate in w.pages.items()
-                        if sid != session_id
-                        and candidate in assigned_by_other
-                        and matches(candidate)
-                    ),
-                    None,
-                )
             if active_matching_owner is not None:
                 w.media_page_conflicts[session_id] = True
                 raise RuntimeError(
@@ -1091,14 +922,7 @@ foreach ($root in $roots) {
             w.context = page.context
             w._connected = True
             page.bring_to_front()
-            with self._session_state_lock:
-                self._session_targets[session_id] = page.url
-                self._session_heartbeats[session_id] = time.monotonic()
             return True
-
-        def _connect(w: PlaywrightWorker):
-            with self._page_assignment_lock:
-                return _connect_page(w)
 
         return bool(self._execute(_connect, timeout=90.0))
 
@@ -1110,23 +934,6 @@ foreach ($root in $roots) {
         if assigned is not None and assigned.is_closed():
             w.pages.pop(session_id, None)
             w.active_page = assigned = None
-
-        other_targets = self._other_recent_session_targets(session_id)
-
-        def owned_by_other(page):
-            return any(self._same_browser_page_route(page.url, owner_url) for _, owner_url in other_targets)
-
-        if target_url:
-            owner = next(
-                (owner for owner, owner_url in other_targets
-                 if self._same_browser_page_route(target_url, owner_url)),
-                None,
-            )
-            if owner is not None:
-                raise RuntimeError(
-                    "Google AI Studio chat collision: this Studio URL is already assigned to "
-                    f"active workflow session {owner}. Give each concurrent workflow its own Studio chat URL."
-                )
 
         def matching(page, allow_redirect=True):
             if page.is_closed():
@@ -1160,10 +967,7 @@ foreach ($root in $roots) {
         # It must never navigate a tab attached to another workflow.
         used_pages = list(w.pages.values())
         contexts = browser.contexts
-        available = [
-            page for context in contexts for page in context.pages
-            if page not in used_pages and not page.is_closed() and not owned_by_other(page)
-        ]
+        available = [page for context in contexts for page in context.pages if page not in used_pages]
         page = next((candidate for candidate in available if matching(candidate, allow_redirect=False)), None)
         if page is None:
             page = next((candidate for candidate in available if matching(candidate)), None)
@@ -1207,9 +1011,6 @@ foreach ($root in $roots) {
         w.context = page.context
         w._connected = True
         remember_target(page)
-        with self._session_state_lock:
-            self._session_targets[session_id] = page.url
-            self._session_heartbeats[session_id] = time.monotonic()
         if create:
             page.bring_to_front()
         logger.info("Attached workflow session '%s' to an AI Studio tab.", session_id)
@@ -1218,24 +1019,19 @@ foreach ($root in $roots) {
     def connect_cdp(self, port: Optional[int] = None, create_if_missing: bool = True,
                     url: Optional[str] = None) -> bool:
         """Attach to local DevTools, optionally opening the supplied Studio URL."""
-        session_id = self._session_id()
-        self._connection_errors.pop(session_id, None)
         try:
             target_url = normalize_ai_studio_url(url) if url else None
 
             def _connect(w: PlaywrightWorker):
-                with self._page_assignment_lock:
-                    errors = []
-                    browser = self._existing_browser(w, port, errors)
-                    if browser is None and errors:
-                        logger.debug("Could not attach to DevTools: %s", "; ".join(errors))
-                    return browser is not None and self._open_studio_page(w, browser, target_url, create_if_missing)
+                errors = []
+                browser = self._existing_browser(w, port, errors)
+                if browser is None and errors:
+                    logger.debug("Could not attach to DevTools: %s", "; ".join(errors))
+                return browser is not None and self._open_studio_page(w, browser, target_url, create_if_missing)
 
             return bool(self._execute(_connect, timeout=45.0 if create_if_missing else 25.0))
         except Exception as exc:
-            detail = self._exception_detail(exc)
-            self._connection_errors[session_id] = detail
-            logger.debug("Could not attach to a Studio tab: %s", detail)
+            logger.debug("Could not attach to a Studio tab: %s", exc)
             return False
 
     def _start_managed_browser(self, w: PlaywrightWorker, errors: list):
@@ -1302,18 +1098,17 @@ foreach ($root in $roots) {
             target_url = normalize_ai_studio_url(url or DEFAULT_AI_STUDIO_URL)
 
             def _open(w: PlaywrightWorker):
-                with self._page_assignment_lock:
-                    errors = []
-                    browser = self._existing_browser(w, None, errors)
-                    if browser is None:
-                        if errors:
-                            logger.info(
-                                "The existing Chrome profile did not expose Playwright-compatible CDP; "
-                                "starting the persistent runner profile. Details: %s",
-                                "; ".join(errors),
-                            )
-                        browser = self._start_managed_chrome_browser(w, errors)
-                    return self._open_studio_page(w, browser, target_url, create=True, use_blank=False)
+                errors = []
+                browser = self._existing_browser(w, None, errors)
+                if browser is None:
+                    if errors:
+                        logger.info(
+                            "The existing Chrome profile did not expose Playwright-compatible CDP; "
+                            "starting the persistent runner profile. Details: %s",
+                            "; ".join(errors),
+                        )
+                    browser = self._start_managed_chrome_browser(w, errors)
+                return self._open_studio_page(w, browser, target_url, create=True, use_blank=False)
 
             connected = bool(self._execute(_open, timeout=70.0))
             if connected:
@@ -1353,22 +1148,6 @@ foreach ($root in $roots) {
     # ═══════════════════════════════════════════════════
 
     @staticmethod
-    def _chat_input_is_editable(locator) -> bool:
-        """Avoid Playwright's role-based editable guess for non-editable divs."""
-        try:
-            if bool(locator.evaluate("el => Boolean(el.isContentEditable)", timeout=250)):
-                return True
-            contenteditable = locator.get_attribute("contenteditable", timeout=250)
-            if contenteditable is not None:
-                return False
-        except Exception:
-            pass
-        try:
-            return bool(locator.is_editable(timeout=250))
-        except Exception:
-            return True
-
-    @staticmethod
     def _visible_chat_input(page, *, include_disabled: bool = False):
         """Find the visible Studio composer, optionally returning it while disabled.
 
@@ -1378,28 +1157,6 @@ foreach ($root in $roots) {
         input.
         """
         disabled_candidate = None
-
-        def candidates(locator):
-            """Enumerate matching controls so a stale first match cannot mask the live one."""
-            try:
-                found = locator.all()
-                if found:
-                    yield from found
-                    return
-            except Exception:
-                pass
-            try:
-                count = locator.count()
-                if count:
-                    for index in range(min(count, 12)):
-                        yield locator.nth(index)
-                    return
-            except Exception:
-                pass
-            try:
-                yield locator.first
-            except Exception:
-                yield locator
 
         def consider(locator):
             nonlocal disabled_candidate
@@ -1411,16 +1168,7 @@ foreach ($root in $roots) {
                 except Exception:
                     enabled = True
                 if enabled:
-                    # AI Studio may briefly leave a visible, enabled role
-                    # textbox mounted while its contenteditable editor is
-                    # transitioning.  ``fill`` then waits on that stale node
-                    # for several seconds even though the replacement composer
-                    # is already present later in the DOM.  Skip a visible but
-                    # non-editable duplicate so the selector fallback can find
-                    # the actual composer.
-                    editable = PlaywrightBrowserManager._chat_input_is_editable(locator)
-                    if editable:
-                        return locator
+                    return locator
                 if include_disabled and disabled_candidate is None:
                     disabled_candidate = locator
             except Exception:
@@ -1433,11 +1181,10 @@ foreach ($root in $roots) {
         try:
             semantic = page.get_by_role(
                 "textbox", name=re.compile(r"make changes|ask for anything", re.I)
-            )
-            for candidate in candidates(semantic):
-                found = consider(candidate)
-                if found is not None:
-                    return found
+            ).first
+            found = consider(semantic)
+            if found is not None:
+                return found
         except Exception:
             pass
 
@@ -1455,10 +1202,10 @@ foreach ($root in $roots) {
             '[contenteditable="true"][placeholder*="Make changes" i]',
         ):
             try:
-                for candidate in candidates(page.locator(selector)):
-                    found = consider(candidate)
-                    if found is not None:
-                        return found
+                locator = page.locator(selector).first
+                found = consider(locator)
+                if found is not None:
+                    return found
             except Exception:
                 continue
 
@@ -1466,12 +1213,8 @@ foreach ($root in $roots) {
             # AI Studio app builder (project edit view)
             '[contenteditable="true"][aria-label*="Make changes" i]',
             '[contenteditable="true"][aria-label*="ask for anything" i]',
-            '[contenteditable="plaintext-only"][aria-label*="Make changes" i]',
-            '[contenteditable="plaintext-only"][aria-label*="ask for anything" i]',
             '[contenteditable="true"][placeholder*="Make changes" i]',
             '[contenteditable="true"][placeholder*="ask for anything" i]',
-            '[contenteditable="plaintext-only"][placeholder*="Make changes" i]',
-            '[contenteditable="plaintext-only"][placeholder*="ask for anything" i]',
             'ms-prompt-input [contenteditable="true"]',
             'ms-autosize-textarea [contenteditable="true"]',
             'ms-prompt-input textarea',
@@ -1487,10 +1230,10 @@ foreach ($root in $roots) {
         )
         for selector in selectors:
             try:
-                for candidate in candidates(page.locator(selector)):
-                    found = consider(candidate)
-                    if found is not None:
-                        return found
+                locator = page.locator(selector).first
+                found = consider(locator)
+                if found is not None:
+                    return found
             except Exception:
                 continue
 
@@ -1515,56 +1258,6 @@ foreach ($root in $roots) {
     def _composer_text_key(value: str) -> str:
         """Compare composer text while ignoring browser-normalized whitespace."""
         return " ".join(str(value or "").replace("\u00a0", " ").split())
-
-    def _fill_chat_composer(self, page, prompt: str, *, timeout: float = 15.0):
-        """Fill and verify the currently editable AI Studio composer.
-
-        Studio can replace its contenteditable node while another workflow is
-        active.  A locator that was visible when discovered may become stale or
-        non-editable before Playwright's fill action runs. Re-discover the live
-        composer and retry the *fill only* for a short bounded period; the Send
-        action remains a separate, single verified action in ``send_prompt``.
-        """
-        expected = self._composer_text_key(prompt)
-        deadline = time.monotonic() + max(0.5, float(timeout))
-        last_error = None
-        while time.monotonic() < deadline:
-            locator = self._visible_chat_input(page)
-            if locator is None:
-                time.sleep(0.2)
-                continue
-            try:
-                locator.wait_for(state="visible", timeout=700)
-                if not locator.is_enabled(timeout=300) or not self._chat_input_is_editable(locator):
-                    time.sleep(0.2)
-                    continue
-                remaining_ms = max(500, min(3500, int((deadline - time.monotonic()) * 1000)))
-                try:
-                    locator.fill(prompt, timeout=remaining_ms)
-                except Exception as exc:
-                    last_error = exc
-
-                try:
-                    actual = locator.input_value(timeout=500)
-                except Exception:
-                    try:
-                        actual = locator.inner_text(timeout=500)
-                    except Exception:
-                        actual = locator.evaluate(
-                            "el => ('value' in el ? el.value : el.innerText || el.textContent || '')",
-                            timeout=500,
-                        )
-                if expected and self._composer_text_key(actual) == expected:
-                    return locator
-            except Exception as exc:
-                last_error = exc
-            time.sleep(0.2)
-
-        detail = f": {last_error}" if last_error is not None else ""
-        raise RuntimeError(
-            "Could not fill and verify the live AI Studio prompt field before the composer changed"
-            f"{detail}"
-        ) from last_error
 
     @staticmethod
     def _visible_composer_blocker(page) -> str:
@@ -2151,9 +1844,51 @@ foreach ($root in $roots) {
                 if line.strip()
             )
 
-            progress["stage"] = "filling and verifying the live chat composer"
-            inp = self._fill_chat_composer(page, prompt, timeout=15.0)
+            fill_error = None
+            try:
+                # Two active workflows can make Studio's app-builder editor
+                # briefly slow to acknowledge a fill even after it has accepted
+                # the whole prompt. Allow the editor time to settle; if Playwright
+                # still times out, read back the text before deciding whether the
+                # input failed. Never click Send based on a partial match.
+                progress["stage"] = "filling the chat composer"
+                inp.fill(prompt, timeout=12000)
+            except Exception as exc:
+                fill_error = exc
+
+            progress["stage"] = "verifying the composer text"
+            try:
+                actual = inp.input_value(timeout=2000)
+            except Exception:
+                try:
+                    actual = inp.inner_text(timeout=2000)
+                except Exception:
+                    try:
+                        actual = inp.evaluate(
+                            "el => ('value' in el ? el.value : el.innerText || el.textContent || '')",
+                            timeout=2000,
+                        )
+                    except Exception as read_error:
+                        if fill_error is not None:
+                            raise RuntimeError(
+                                f"Could not fill or verify the detected AI Studio prompt field: {fill_error}"
+                            ) from read_error
+                        raise RuntimeError(
+                            f"Could not verify the detected AI Studio prompt field: {read_error}"
+                        ) from read_error
+
             expected_key = self._composer_text_key(prompt)
+            actual_key = self._composer_text_key(actual)
+            if not expected_key or actual_key != expected_key:
+                if fill_error is not None:
+                    raise RuntimeError(
+                        f"Could not fill the detected AI Studio prompt field: {fill_error}"
+                    ) from fill_error
+                raise RuntimeError("Prompt verification failed: the AI Studio input does not contain the full text. Nothing was submitted.")
+            if fill_error is not None:
+                logger.warning(
+                    "AI Studio fill timed out after populating the composer; verified the full prompt and continuing to one Send click."
+                )
 
             if cancel_event and cancel_event.is_set():
                 return "cancelled"
@@ -2170,17 +1905,8 @@ foreach ($root in $roots) {
 
             if send_button is not None:
                 progress["stage"] = "submitting the prompt"
-                # Chromium can be slow to acknowledge a real button click when
-                # another workflow is active in the same browser. A Playwright
-                # timeout is not proof that the click was never dispatched, so
-                # record it and verify the page before considering a fallback.
-                send_click_error = None
+                send_button.click(timeout=5000)
                 submit_method = "Send button"
-                try:
-                    send_button.click(timeout=10000)
-                except Exception as exc:
-                    send_click_error = exc
-                    submit_method = "Send button (submission confirmed after click timeout)"
             else:
                 # AI Studio's app-builder prompt is a multiline textarea, where
                 # Enter inserts a newline instead of submitting. Do not alter the
@@ -2203,115 +1929,58 @@ foreach ($root in $roots) {
             # or an error to render.
             baseline_flat = " ".join(baseline_body.casefold().split())
             prompt_flat = " ".join(prompt.casefold().split())
-            def wait_for_acceptance(timeout_s: float) -> bool:
-                deadline = time.monotonic() + timeout_s
-                while time.monotonic() < deadline:
-                    if cancel_event and cancel_event.is_set():
-                        return False
-                    try:
-                        body_now = page.locator("body").inner_text(timeout=500)
-                    except Exception:
-                        body_now = ""
-                    try:
-                        remaining_input = inp.input_value(timeout=500)
-                    except Exception:
-                        try:
-                            remaining_input = inp.inner_text(timeout=500)
-                        except Exception:
-                            remaining_input = ""
-                    body_flat = " ".join(body_now.casefold().split())
-                    composer_flat = " ".join((remaining_input or "").casefold().split())
-                    composer_prompt_count = int(bool(prompt_flat) and prompt_flat in composer_flat)
-                    prompt_increased = (
-                        bool(prompt_flat)
-                        and body_flat.count(prompt_flat)
-                        > baseline_flat.count(prompt_flat) + composer_prompt_count
-                    )
-                    state_now = self._inspect_page(page, quick=True)
-                    current_lines = Counter(
-                        " ".join(line.casefold().split())
-                        for line in body_now.splitlines()
-                        if line.strip()
-                    )
-                    has_error = any(
-                        current_lines[line] > baseline_lines[line]
-                        and re.search(
-                            r"quota|rate limit|resource[_\s-]*exhausted|try again later|failed to generate",
-                            line,
-                            re.I,
-                        )
-                        for line in current_lines
-                    )
-                    if (
-                        prompt_increased
-                        or state_now.get("is_generating")
-                        or has_error
-                        or (not (remaining_input or "").strip() and body_now != baseline_body)
-                    ):
-                        return True
-                    time.sleep(0.2)
-                return False
-
             accepted = False
             progress["stage"] = "confirming Studio accepted the prompt"
-            accepted = wait_for_acceptance(8.0)
-            if cancel_event and cancel_event.is_set():
-                return "cancelled"
-
-            fallback_attempted = False
-            if not accepted and send_click_error is not None:
-                # Only issue the one DOM fallback if the composer still holds
-                # this exact prompt and the page shows neither a new user turn
-                # nor active generation. This avoids resending a prompt whose
-                # first click succeeded but whose Playwright acknowledgment lagged.
+            accept_deadline = time.monotonic() + 8.0
+            while time.monotonic() < accept_deadline:
+                if cancel_event and cancel_event.is_set():
+                    return "cancelled"
                 try:
-                    current_body = page.locator("body").inner_text(timeout=1000)
+                    body_now = page.locator("body").inner_text(timeout=500)
                 except Exception:
-                    current_body = ""
+                    body_now = ""
                 try:
-                    current_input = inp.input_value(timeout=750)
+                    remaining_input = inp.input_value(timeout=500)
                 except Exception:
                     try:
-                        current_input = inp.inner_text(timeout=750)
+                        remaining_input = inp.inner_text(timeout=500)
                     except Exception:
-                        current_input = ""
-                current_state = self._inspect_page(page, quick=True)
-                current_body_flat = " ".join(current_body.casefold().split())
-                prompt_in_history = (
+                        remaining_input = ""
+                body_flat = " ".join(body_now.casefold().split())
+                composer_flat = " ".join((remaining_input or "").casefold().split())
+                composer_prompt_count = int(bool(prompt_flat) and prompt_flat in composer_flat)
+                prompt_increased = (
                     bool(prompt_flat)
-                    and current_body_flat.count(prompt_flat) > baseline_flat.count(prompt_flat)
+                    and body_flat.count(prompt_flat)
+                    > baseline_flat.count(prompt_flat) + composer_prompt_count
                 )
-                prompt_still_in_composer = self._composer_text_key(current_input) == expected_key
+                state_now = self._inspect_page(page, quick=True)
+                current_lines = Counter(
+                    " ".join(line.casefold().split())
+                    for line in body_now.splitlines()
+                    if line.strip()
+                )
+                has_error = any(
+                    current_lines[line] > baseline_lines[line]
+                    and re.search(
+                        r"quota|rate limit|resource[_\s-]*exhausted|try again later|failed to generate",
+                        line,
+                        re.I,
+                    )
+                    for line in current_lines
+                )
                 if (
-                    prompt_still_in_composer
-                    and not prompt_in_history
-                    and not current_state.get("is_generating")
+                    prompt_increased
+                    or state_now.get("is_generating")
+                    or has_error
+                    or (not (remaining_input or "").strip() and body_now != baseline_body)
                 ):
-                    try:
-                        if send_button.is_visible(timeout=500) and send_button.is_enabled(timeout=500):
-                            fallback_attempted = True
-                            send_button.evaluate("element => element.click()", timeout=1500)
-                            submit_method = "verified DOM fallback after delayed Send click"
-                            accepted = wait_for_acceptance(8.0)
-                    except Exception as fallback_error:
-                        logger.warning(
-                            "AI Studio Send click timed out and the verified DOM fallback failed: %s",
-                            fallback_error,
-                        )
+                    accepted = True
+                    break
+                time.sleep(0.2)
 
             if not accepted:
                 w.submission_state.pop(session_id, None)
-                if send_button is not None and send_click_error is not None:
-                    fallback_detail = (
-                        "The guarded DOM retry did not confirm delivery. "
-                        if fallback_attempted else
-                        "The page state did not make a retry safe. "
-                    )
-                    raise RuntimeError(
-                        "AI Studio did not confirm the Send action after a click error. "
-                        f"{fallback_detail}The prompt was not counted as complete; inspect the "
-                        "composer and chat before resuming to avoid a duplicate submission."
-                    ) from send_click_error
                 raise RuntimeError(
                     "AI Studio did not confirm the prompt submission. The input stayed in place, "
                     "so the step was not counted or retried automatically."

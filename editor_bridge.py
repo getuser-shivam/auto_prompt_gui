@@ -2183,11 +2183,7 @@ class EditorBridge:
             try:
                 pw = get_playwright_manager(self.browser_session_id)
                 if not pw.is_connected():
-                    connection_error = pw.get_connection_error()
-                    raise RuntimeError(
-                        connection_error
-                        or "Click Connect / Open Studio to connect the Studio tab, then try again."
-                    )
+                    raise RuntimeError("Click Connect / Open Studio to connect the Studio tab, then try again.")
                 state = pw.get_chat_status()
                 self._verify_studio_target(pw, state)
                 if state.get("requires_login"):

@@ -542,96 +542,6 @@ class MediaWorkflow:
         self._save()
         return identity
 
-    @staticmethod
-    def _saved_edit_page_matches(page, metadata, visibility):
-        """Confirm a resumable YouTube upload is the exact saved package.
-
-        Studio can finish publishing after Playwright loses its save toast. A
-        matching title alone is not enough to adopt that result: compare the
-        complete description, visibility, and Studio's uploaded-thumbnail
-        marker on the video's details page before treating the upload as done.
-        """
-        try:
-            if not re.search(r"/video/[\w-]+/edit(?:$|[?#])", page.url or ""):
-                return False
-
-            def read_text(selectors, accessible_name, timeout):
-                """Read a Studio textbox across legacy IDs and current aria labels."""
-                candidates = []
-                for selector in selectors:
-                    try:
-                        candidates.append(page.locator(selector).first)
-                    except Exception:
-                        continue
-                try:
-                    candidates.append(
-                        page.get_by_role("textbox", name=re.compile(accessible_name, re.I)).first
-                    )
-                except Exception:
-                    pass
-                for candidate in candidates:
-                    try:
-                        if candidate.count() == 0:
-                            continue
-                        value = candidate.inner_text(timeout=timeout) or ""
-                        if not value:
-                            try:
-                                value = candidate.input_value(timeout=timeout) or ""
-                            except Exception:
-                                pass
-                        if value:
-                            return value
-                    except Exception:
-                        continue
-                return None
-
-            actual_title = read_text(
-                (
-                    "#title-textarea #textbox",
-                    '[role="textbox"][aria-label*="title" i]',
-                ),
-                r"title",
-                2000,
-            )
-            actual_description = read_text(
-                (
-                    "#description-textarea #textbox",
-                    '[role="textbox"][aria-label*="Tell viewers about your video" i]',
-                ),
-                r"description|tell viewers about your video",
-                3000,
-            )
-            if actual_title is None or actual_description is None:
-                return False
-            key = lambda value: " ".join(str(value or "").replace("\u00a0", " ").split())
-            if key(actual_title) != key(metadata.get("title")):
-                return False
-            if key(actual_description) != key(metadata.get("description")):
-                return False
-            body = page.locator("body").inner_text(timeout=3000) or ""
-            if not re.search(
-                rf"\bVisibility\s+{re.escape(str(visibility))}\b",
-                body,
-                re.I,
-            ):
-                return False
-            thumbnail_present = False
-            for selector in (
-                'button[aria-label*="uploaded thumbnail" i]',
-                'button[aria-label*="thumbnail preview" i]',
-                "#preview-button",
-            ):
-                candidate = page.locator(selector).first
-                try:
-                    if candidate.count() and candidate.is_visible(timeout=500):
-                        thumbnail_present = True
-                        break
-                except Exception:
-                    continue
-            return thumbnail_present
-        except Exception:
-            return False
-
     def _adopt_saved_upload_by_identity(self, identity):
         """Reuse a confirmed upload when an exact package was already saved.
 
@@ -2878,23 +2788,6 @@ class MediaWorkflow:
             self._save()
             self.status("upload", detail)
 
-        def record_saved_video(video_id, detail):
-            """Persist the positive Studio result before returning to the engine."""
-            edit_url = f"https://studio.youtube.com/video/{video_id}/edit"
-            self.manifest.update({
-                "upload_saved": True,
-                "upload_stage": "saved",
-                "upload_visibility": self.visibility,
-                "studio_page": edit_url,
-                "youtube_video_id": video_id,
-                "youtube_video_url": f"https://youtu.be/{video_id}",
-                "thumbnail_uploaded": True,
-            })
-            self.manifest.pop("upload_error", None)
-            self.manifest.pop("thumbnail_verification_required", None)
-            upload_stage("saved", detail)
-            return edit_url
-
         def upload_failed(exc):
             message = str(exc)
             self.manifest["upload_error"] = message
@@ -2939,10 +2832,10 @@ class MediaWorkflow:
                     match = re.search(r"youtu\.be/([\w-]+)", href)
                     if match:
                         video_id = match.group(1)
-                        return record_saved_video(
-                            video_id,
-                            "YouTube Studio already confirmed this upload as published.",
-                        )
+                        self.manifest["youtube_video_id"] = video_id
+                        self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                        upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
+                        return f"https://studio.youtube.com/video/{video_id}/edit"
                 return None
             def thumbnail_verification_notice():
                 notice = page.get_by_text(re.compile(
@@ -2976,10 +2869,10 @@ class MediaWorkflow:
                     match = re.search(r"youtu\.be/([\w-]+)", href or "")
                     if match:
                         video_id = match.group(1)
-                        return record_saved_video(
-                            video_id,
-                            "YouTube Studio already confirmed this upload as published.",
-                        )
+                        self.manifest["youtube_video_id"] = video_id
+                        self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                        upload_stage("saved", "YouTube Studio already confirmed this upload as published.")
+                        return f"https://studio.youtube.com/video/{video_id}/edit"
                 adopted = adopt_published_confirmation()
                 if adopted:
                     return adopted
@@ -3130,118 +3023,22 @@ class MediaWorkflow:
                 )
 
             def find_saved_video():
-                """Return an existing upload only after checking the same package.
+                """Return an already-saved Studio edit URL for this run.
 
-                Studio can finish saving after Playwright loses its publish
-                toast. Search all already-open Studio pages first, then inspect
-                the matching video's details in a temporary tab. Never navigate
-                away from an active resumable upload dialog.
+                Studio can show a Public/Processing row underneath the upload
+                modal while the modal URL still contains ``d=ud``.  The old
+                guard refused to inspect that DOM, so a completed upload was
+                retried until the step timed out.  Inspect the current page
+                first; only navigate to the content list when it is safe.
                 """
                 wanted = (metadata.get("title") or "").strip()
-                def package_was_verified_before_save():
-                    """Require the run log to bind tags/thumb to the exact pre-save package."""
-                    stages = [entry.get("stage") for entry in self.manifest.get("upload_log", [])]
-                    try:
-                        save_index = max(index for index, stage in enumerate(stages) if stage == "saving")
-                    except ValueError:
-                        save_index = len(stages)
-                    before_save = stages[:save_index]
-                    try:
-                        validated_index = max(
-                            index for index, stage in enumerate(before_save) if stage == "validated"
-                        )
-                    except ValueError:
-                        return False
-                    relevant = before_save[:validated_index + 1]
-                    return "thumbnail_verified" in relevant and "tags_verified" in relevant
 
-                package_verified = package_was_verified_before_save()
-
-                def pages_for_channel():
-                    pages = []
-                    browser = getattr(w, "browser", None)
-                    for context in getattr(browser, "contexts", []) or []:
-                        for candidate_page in getattr(context, "pages", []) or []:
-                            try:
-                                if candidate_page.is_closed() or channel_id(candidate_page.url) != actual:
-                                    continue
-                                if all(candidate_page is not item for item in pages):
-                                    pages.append(candidate_page)
-                            except Exception:
-                                continue
-                    try:
-                        if not page.is_closed() and channel_id(page.url) == actual:
-                            if all(page is not item for item in pages):
-                                pages.insert(0, page)
-                    except Exception:
-                        pass
-                    return pages
-
-                def verified_edit_url(video_id):
-                    """Verify exact title/description/public state and accepted thumbnail."""
-                    edit_url = f"https://studio.youtube.com/video/{video_id}/edit"
-                    if not package_verified:
-                        # A title and description alone do not prove that tags
-                        # and the custom thumbnail belonged to this upload.
-                        return None
-                    for candidate_page in pages_for_channel():
-                        try:
-                            if re.search(rf"/video/{re.escape(video_id)}/edit(?:$|[?#])", candidate_page.url or ""):
-                                if self._saved_edit_page_matches(candidate_page, metadata, self.visibility):
-                                    return record_saved_video(
-                                        video_id,
-                                        "Matched the saved Studio details page to the validated upload package.",
-                                    )
-                        except Exception:
-                            continue
-
-                    contexts = getattr(getattr(w, "browser", None), "contexts", []) or []
-                    context = next(iter(contexts), None)
-                    if context is None:
-                        return None
-                    temporary = None
-                    try:
-                        temporary = context.new_page()
-                        temporary.goto(edit_url, wait_until="domcontentloaded", timeout=30000)
-                        try:
-                            temporary.locator("#title-textarea #textbox").wait_for(
-                                state="visible", timeout=15000
-                            )
-                        except Exception:
-                            return None
-                        if self._saved_edit_page_matches(temporary, metadata, self.visibility):
-                            return record_saved_video(
-                                video_id,
-                                "Matched the saved Studio details page to the validated upload package.",
-                            )
-                    except Exception:
-                        return None
-                    finally:
-                        if temporary is not None:
-                            try:
-                                temporary.close()
-                            except Exception:
-                                pass
-                    return None
-
-                # A live detail page is the strongest signal and avoids
-                # redirecting or disturbing an upload editor behind it.
-                for candidate_page in pages_for_channel():
-                    match = re.search(r"/video/([\w-]+)/edit(?:$|[?#])", candidate_page.url or "")
-                    if match and package_verified and self._saved_edit_page_matches(
-                        candidate_page, metadata, self.visibility
-                    ):
-                        return record_saved_video(
-                            match.group(1),
-                            "Matched the open Studio details page to the validated upload package.",
-                        )
-
-                def scan_saved_rows(candidate_page):
-                    links = candidate_page.locator('a[href*="/video/"]')
+                def scan_saved_rows():
+                    links = page.locator('a[href*="/video/"]')
                     for candidate in links.all():
                         try:
                             text = (candidate.inner_text(timeout=1500) or "").strip()
-                            if not wanted or wanted.casefold() not in text.casefold():
+                            if not wanted or wanted not in text:
                                 continue
                             status_text = candidate.evaluate(
                                 """(el) => {
@@ -3256,7 +3053,8 @@ class MediaWorkflow:
                             if not re.search(r"Private|Public|Unlisted|Uploaded|Processing", status_text, re.I) \
                                     or re.search(r"Draft|Upload interrupted", status_text, re.I):
                                 continue
-                            if not re.search(rf"\b{re.escape(self.visibility)}\b", status_text, re.I):
+                            if self.visibility == "public" and not re.search(
+                                    r"Public|Uploaded|Processing", status_text, re.I):
                                 # Never turn an accidentally private Studio
                                 # draft into a successful public upload.
                                 continue
@@ -3264,57 +3062,47 @@ class MediaWorkflow:
                             match = re.search(r"/video/([\w-]+)(?:/edit)?", href)
                             if match:
                                 video_id = match.group(1)
-                                verified = verified_edit_url(video_id)
-                                if verified:
-                                    return verified
+                                self.manifest["youtube_video_id"] = video_id
+                                self.manifest["youtube_video_url"] = f"https://youtu.be/{video_id}"
+                                processing = bool(re.search(r"Processing", status_text, re.I))
+                                upload_stage(
+                                    "saved",
+                                    "YouTube Studio accepted the video; HD processing may continue in the background."
+                                    if processing else
+                                    "YouTube Studio already shows the uploaded video in the channel.",
+                                )
+                                return f"https://studio.youtube.com/video/{video_id}/edit"
                         except Exception:
                             continue
                     return None
 
-                pages = pages_for_channel()
-                for candidate_page in pages:
-                    if "/videos/upload" in (candidate_page.url or ""):
-                        # It is safe to read the underlying row but never to
-                        # navigate this live editor away during reconciliation.
-                        existing = scan_saved_rows(candidate_page)
-                        if existing:
-                            return existing
-                        continue
-                    existing = scan_saved_rows(candidate_page)
-                    if existing:
-                        return existing
-
-                # Use a short-lived tab for the content list if the current
-                # page is an upload editor or there is no channel-content tab.
-                # This leaves a resumable transfer and the user's existing tab
-                # untouched while we reconcile an ambiguous Save result.
-                contexts = getattr(getattr(w, "browser", None), "contexts", []) or []
-                context = next(iter(contexts), None)
-                if context is None:
+                current = scan_saved_rows()
+                if current:
+                    return current
+                # Never navigate away from an active upload editor just to
+                # inspect the content list.  Studio uses ``d=ud`` for both an
+                # interrupted row and a live upload dialog; navigating the
+                # latter cancels the transfer we are trying to resume.
+                if "/videos/upload" in (page.url or "") and "d=ud" in (page.url or ""):
                     return None
-                temporary = None
+                content_url = f"https://studio.youtube.com/channel/{actual}/videos"
                 try:
-                    temporary = context.new_page()
-                    temporary.goto(
-                        f"https://studio.youtube.com/channel/{actual}/videos",
-                        wait_until="domcontentloaded",
-                        timeout=60000,
-                    )
+                    page.goto(content_url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(5000)
+                except Exception as exc:
+                    # Studio may redirect /videos to its upload-list route
+                    # while the interrupted row is hydrating.  A concurrent
+                    # same-target navigation is harmless; wait for the route
+                    # already in progress instead of losing the resumable
+                    # draft.
+                    if "interrupted by another navigation" not in str(exc):
+                        return None
                     try:
-                        temporary.locator('a[href*="/video/"]').first.wait_for(
-                            state="attached", timeout=15000
-                        )
+                        page.wait_for_load_state("domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2000)
                     except Exception:
                         return None
-                    return scan_saved_rows(temporary)
-                except Exception:
-                    return None
-                finally:
-                    if temporary is not None:
-                        try:
-                            temporary.close()
-                        except Exception:
-                            pass
+                return scan_saved_rows()
 
             # A previous save may have completed after the runner lost its
             # toast. Adopt it before attempting any new upload.
@@ -3919,8 +3707,6 @@ class MediaWorkflow:
                 "validated",
                 "Validated the same video identity, title, description, tags, thumbnail, and visibility before Save.",
             )
-            self.manifest["upload_save_attempted"] = True
-            self._save()
             # Studio replaces the footer when the Visibility tab paints.  A
             # Save locator captured before that repaint becomes a detached or
             # hidden node; poll the dialog and reacquire the live button just
@@ -3954,19 +3740,13 @@ class MediaWorkflow:
             live_save = self._visible(dialog.get_by_role("button", name=re.compile(r"^(Save|Done|Publish)$", re.I)))
             if live_save is not None:
                 save = live_save
-            save_click_error = None
             try:
                 save.click(timeout=120000)
-            except Exception as exc:
-                # A Playwright timeout can happen after Studio accepted the
-                # click. Do not click Save a second time while that result is
-                # ambiguous; the confirmation/reconciliation loop below will
-                # adopt the existing video or leave this same draft resumable.
-                save_click_error = exc
-                upload_stage(
-                    "save_ack_pending",
-                    "Studio did not acknowledge the Save click; checking the current upload before any retry.",
-                )
+            except Exception:
+                live_save = self._visible_text(dialog.get_by_text(re.compile(r"^(Save|Done|Publish)$", re.I), exact=True))
+                if live_save is None:
+                    raise
+                live_save.click(force=True, timeout=120000)
             publish_anyway_clicked = False
             def publish_anyway_if_required():
                 """Confirm Studio's policy-check warning for an intended public upload.
@@ -4037,33 +3817,10 @@ class MediaWorkflow:
                 existing = find_saved_video()
                 if existing:
                     return existing
-                if save_click_error is not None:
-                    raise RuntimeError(
-                        "Studio did not confirm the Save click. No second Save click was sent; "
-                        "resume this same upload to reconcile the result before retrying."
-                    ) from save_click_error
                 raise TimeoutError("YouTube Studio did not confirm the upload save/publish action.")
-            existing = find_saved_video()
-            if existing:
-                return existing
-            video_id_match = re.search(r"/video/([\w-]+)/edit(?:$|[?#])", page.url or "")
-            if video_id_match:
-                return record_saved_video(
-                    video_id_match.group(1),
-                    "YouTube Studio confirmed the upload save and opened its exact video details page.",
-                )
             upload_stage("saved", "YouTube Studio confirmed the upload save.")
             return page.url
         try:
-            # Step 26 can be authored as a Gemini render step. In that case
-            # execute_media_step() connects Gemini, then _finish_video()
-            # reaches this YouTube upload path after the video and metadata
-            # are ready. YouTube has its own workflow-scoped browser session,
-            # so it must be connected here before asking that session's worker
-            # to open the upload editor. Reconnecting an already attached
-            # session is safe and reuses its existing Studio tab.
-            if not getattr(self, "test_pages", None):
-                self.connect("youtube")
             url = self._call(upload, timeout=1200, service="youtube")
         except Exception as exc:
             upload_failed(exc)

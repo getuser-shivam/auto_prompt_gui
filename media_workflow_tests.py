@@ -9,7 +9,6 @@ from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
-from auto_prompt_gui import AutoPromptGUI
 from media_workflow import MediaWorkflow, channel_id, infer_media_step, media_url, parse_metadata
 from workflow_engine import Workflow, WorkflowEngine, WorkflowStep
 
@@ -51,79 +50,6 @@ class MediaTests(unittest.TestCase):
             title_ready=True,
             transfer_active=True,
             progress=True,
-        ))
-
-    def test_saved_video_reconciliation_requires_exact_details_visibility_and_thumbnail(self):
-        class Locator:
-            def __init__(self, value="", visible=True):
-                self.value = value
-                self.visible = visible
-
-            def count(self):
-                return 1
-
-            @property
-            def first(self):
-                return self
-
-            def inner_text(self, timeout=None):
-                return self.value
-
-            def is_visible(self, timeout=None):
-                return self.visible
-
-        class Page:
-            url = "https://studio.youtube.com/video/video123/edit"
-
-            def __init__(self, title, description, body, thumbnail=True, aria_fields=False):
-                title_selector = '[role="textbox"][aria-label*="title" i]' if aria_fields else "#title-textarea #textbox"
-                description_selector = (
-                    '[role="textbox"][aria-label*="Tell viewers about your video" i]'
-                    if aria_fields else "#description-textarea #textbox"
-                )
-                self.values = {
-                    title_selector: Locator(title),
-                    description_selector: Locator(description),
-                    "body": Locator(body),
-                    'button[aria-label*="uploaded thumbnail" i]': Locator(visible=thumbnail),
-                    'button[aria-label*="thumbnail preview" i]': Locator(visible=False),
-                    "#preview-button": Locator(visible=False),
-                }
-
-            def locator(self, selector):
-                return self.values[selector]
-
-        metadata = {
-            "title": "Pulsars: अंतरिक्ष के रहस्यमयी लाइटहाउस",
-            "description": "First paragraph\n\nSecond paragraph",
-        }
-        matching = Page(
-            metadata["title"],
-            "First paragraph\nSecond paragraph",
-            "Visibility\nPublic",
-        )
-        self.assertTrue(MediaWorkflow._saved_edit_page_matches(matching, metadata, "public"))
-        current_studio_dom = Page(
-            metadata["title"],
-            metadata["description"],
-            "Visibility\nPublic",
-            aria_fields=True,
-        )
-        self.assertTrue(MediaWorkflow._saved_edit_page_matches(current_studio_dom, metadata, "public"))
-        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
-            Page(metadata["title"], metadata["description"], "Visibility\nPrivate"),
-            metadata,
-            "public",
-        ))
-        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
-            Page(metadata["title"], "Different description", "Visibility\nPublic"),
-            metadata,
-            "public",
-        ))
-        self.assertFalse(MediaWorkflow._saved_edit_page_matches(
-            Page(metadata["title"], metadata["description"], "Visibility\nPublic", thumbnail=False),
-            metadata,
-            "public",
         ))
         self.assertFalse(MediaWorkflow._studio_editor_ready(
             "Uploading 42%\nSaved as private",
@@ -473,44 +399,6 @@ class MediaTests(unittest.TestCase):
         }
         self.assertEqual(workflow._upload(), "https://studio.youtube.com/video/test-id/edit")
 
-    def test_saved_upload_checkpoint_allows_final_export_step_to_resume(self):
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder)
-            run_id = "run-final-export"
-            run_dir = output / run_id
-            run_dir.mkdir()
-            final_prompt = (
-                "Step 26: Export the final documentary – render highest available, "
-                "then upload the verified video and thumbnail."
-            )
-            manifest = {
-                "auto_step": {"prompt": final_prompt, "kind": "video"},
-                "upload_saved": True,
-            }
-            (run_dir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
-            )
-            (output / "latest.json").write_text(
-                json.dumps({"run": run_id}), encoding="utf-8"
-            )
-            steps = [WorkflowStep(f"Step {index + 1}", f"Prompt {index + 1}") for index in range(25)]
-            steps.append(WorkflowStep("Step 26", final_prompt))
-            workflow = Workflow("Gemini Single Video Test", steps=steps)
-            app = AutoPromptGUI.__new__(AutoPromptGUI)
-            app._workflow_target_settings = {
-                workflow.name: {"media_output": str(output)}
-            }
-
-            self.assertEqual(infer_media_step(final_prompt), "video")
-            self.assertTrue(app._media_checkpoint_matches_step(workflow, workflow.name, 25))
-            self.assertFalse(app._media_checkpoint_matches_step(workflow, workflow.name, 24))
-
-            manifest["auto_step"]["prompt"] = "a different final export prompt"
-            (run_dir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
-            )
-            self.assertFalse(app._media_checkpoint_matches_step(workflow, workflow.name, 25))
-
     def test_upload_identity_binds_video_thumbnail_and_metadata(self):
         from PIL import Image
 
@@ -645,54 +533,6 @@ class MediaTests(unittest.TestCase):
             finish_mock.assert_called_once()
             upload_mock.assert_not_called()
             self.assertNotIn("auto_step", workflow.manifest)
-
-    def test_upload_connects_youtube_session_before_studio_action(self):
-        """A Gemini-routed final render must open its separate YouTube session."""
-        from PIL import Image
-
-        with tempfile.TemporaryDirectory() as folder:
-            workflow = MediaWorkflow(
-                "step26-gemini-final", gemini=GEMINI, youtube=YOUTUBE,
-                output=folder, audience="not made for kids", visibility="public",
-            )
-            workflow.run_dir = Path(folder) / "run-1"
-            workflow.run_dir.mkdir()
-            video = workflow.run_dir / "video.mp4"
-            thumbnail = workflow.run_dir / "thumbnail.jpg"
-            video.write_bytes(b"test video package")
-            Image.new("RGB", (1280, 720), "navy").save(thumbnail, format="JPEG")
-            workflow.manifest = {
-                "video": str(video),
-                "thumbnail": str(thumbnail),
-                "metadata": {
-                    "title": "Test documentary",
-                    "description": "A link-free test description.",
-                    "tags": ["test"],
-                },
-                "thumbnail_source": "gemini-existing",
-            }
-            events = []
-
-            def connect(service):
-                events.append(("connect", service))
-
-            def call(_fn, timeout=90, service="gemini"):
-                events.append(("call", service))
-                return "saved"
-
-            with mock.patch.object(workflow, "connect", side_effect=connect), \
-                 mock.patch.object(workflow, "_call", side_effect=call), \
-                 mock.patch.object(workflow, "_adopt_saved_upload_by_identity", return_value=None), \
-                 mock.patch("media_workflow.verify_full_hd_video", return_value={
-                     "width": 1920, "height": 1080, "fps": 24.0, "duration_seconds": 60.0,
-                 }), \
-                 mock.patch.object(workflow, "_cleanup_uploaded_media"):
-                result = workflow._upload()
-
-            self.assertEqual(result, "YouTube Studio public save submitted. Check Studio for processing status.")
-            self.assertEqual(events, [("connect", "youtube"), ("call", "youtube")])
-            self.assertTrue(workflow.manifest["upload_saved"])
-            self.assertEqual(workflow.manifest["upload_visibility"], "public")
 
     def test_finish_video_prefers_named_gemini_thumbnail_over_video_poster(self):
         """A poster frame must never silently replace the generated title card."""
